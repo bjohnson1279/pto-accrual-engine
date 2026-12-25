@@ -8,9 +8,12 @@ const ISO_DATE_SCHEMA = z
 export const RoundingModeSchema = z.enum(['HALF_UP', 'HALF_EVEN', 'FLOOR', 'CEIL']);
 
 export const AccrualFrequencySchema = z.enum([
+  'WEEKLY',
   'PER_PAY_PERIOD_BIWEEKLY',
   'SEMI_MONTHLY',
   'MONTHLY',
+  'QUARTERLY',
+  'ANNUAL_GRANT',
   'HOURS_WORKED',
 ]);
 
@@ -58,6 +61,7 @@ export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
     roundingMode: RoundingModeSchema.optional(),
     leapYearAnniversaryRule: LeapYearAnniversaryRuleSchema.optional(),
     standardAnnualHours: z.number().positive().optional(),
+    weeklyAnchorDate: ISO_DATE_SCHEMA.optional(),
     biweeklyAnchorDate: ISO_DATE_SCHEMA.optional(),
   })
   .refine(

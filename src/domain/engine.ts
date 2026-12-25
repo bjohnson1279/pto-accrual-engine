@@ -617,6 +617,23 @@ function buildResetDates(
   return resets;
 }
 
+/** Returns the first and last day of the policy year that contains `date`. */
+function policyYearOn(
+  { policy, leapYearRule }: PolicySpan,
+  tenureStart: DateTime<true>,
+  date: DateTime<true>,
+): { start: DateTime<true>; end: DateTime<true> } {
+  const yearStart = (year: number): DateTime<true> =>
+    policy.resetBasis === 'CALENDAR_YEAR'
+      ? parseIsoDate(`${year}-01-01`, 'policyYearStart')
+      : getAnniversaryDateForYear(tenureStart, year, leapYearRule).date;
+  const year = yearStart(date.year) <= date ? date.year : date.year - 1;
+  return {
+    start: yearStart(year),
+    end: yearStart(year + 1).minus({ days: 1 }) as DateTime<true>,
+  };
+}
+
 /** Whether a new policy year began after `previousEnd`, up to and including the rehire date. */
 function hasNewPolicyYear(
   rules: PolicySpan,
@@ -817,7 +834,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     }
 
     // 4. Generate the scheduled vesting event, if there is a waiting period
-    const { waitingPeriodDays, vestingDate } = waitingPeriodFor(current);
+    const { waitingPeriodDays, waitingPeriodMode, vestingDate } = waitingPeriodFor(current);
     const vestIso = formatIsoDate(vestingDate);
     if (waitingPeriodDays > 0 && vestingDate <= currentEnd && !explicitVestingDates.has(vestIso)) {
       timeline.push({
@@ -828,6 +845,18 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         order: orderCounter++,
       });
     }
+
+    // Grants wait for the end of a NO_ACCRUAL waiting period, which would otherwise discard them
+    let earliestGrant = current.start;
+    if (waitingPeriodDays > 0 && waitingPeriodMode === 'NO_ACCRUAL') {
+      const vestingEvents = [...explicitVestingDates]
+        .map((date) => parseIsoDate(date, 'event.date'))
+        .filter((date) => employmentOn(employments, date) === current);
+      const vestsOn = vestingEvents.reduce((a, b) => (b < a ? b : a), vestingDate);
+      earliestGrant = vestsOn > current.start ? vestsOn : current.start;
+    }
+    // Last day of the policy year covered by the latest grant
+    let grantedThrough: DateTime<true> | undefined;
 
     for (const span of policyTimeline) {
       // The part of this employment that the policy covers
@@ -860,11 +889,56 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       if (span.policy.accrualFrequency === 'HOURS_WORKED') {
         continue;
       }
+      // Hours for a year that was granted up front are not accrued again under a later policy
+      const accrualStart =
+        grantedThrough && grantedThrough >= start
+          ? (grantedThrough.plus({ days: 1 }) as DateTime<true>)
+          : start;
+
+      if (span.policy.accrualFrequency === 'ANNUAL_GRANT') {
+        let date = accrualStart > earliestGrant ? accrualStart : earliestGrant;
+        while (date <= end) {
+          const grantDate = date;
+          const leave = unpaidLeaves.find((l) => l.start <= grantDate && (!l.end || l.end >= grantDate));
+          if (leave) {
+            if (!leave.end) {
+              break;
+            }
+            // Grant on the day the employee returns
+            date = leave.end.plus({ days: 1 }) as DateTime<true>;
+            continue;
+          }
+          const [today] = splitByFte(fteTimeline, unpaidLeaves, date, date);
+          const year = policyYearOn(span, current.tenureStart, date);
+          const activeDays = inclusiveDaysBetween(date, year.end);
+          timeline.push({
+            kind: 'SCHEDULED_ACCRUAL',
+            date,
+            isoDate: formatIsoDate(date),
+            priority: EVENT_PRIORITY.ACCRUAL,
+            order: orderCounter++,
+            periodStart: year.start,
+            periodEnd: year.end,
+            activeDays,
+            fteSegments: [{ ...today!, end: year.end, days: activeDays }],
+            totalPeriodDays: inclusiveDaysBetween(year.start, year.end),
+            periodsPerYear: 1,
+          });
+          grantedThrough = year.end;
+          date = year.end.plus({ days: 1 }) as DateTime<true>;
+        }
+        continue;
+      }
+
+      const anchorDate =
+        span.policy.accrualFrequency === 'WEEKLY'
+          ? span.policy.weeklyAnchorDate
+          : span.policy.biweeklyAnchorDate;
       const periods = generateAccrualPeriods(
         span.policy.accrualFrequency,
-        start,
+        accrualStart,
         end,
-        span.policy.biweeklyAnchorDate ?? `${employee.hireDate.slice(0, 4)}-01-01`,
+        anchorDate ?? `${employee.hireDate.slice(0, 4)}-01-01`,
       );
 
       for (const period of periods) {
@@ -875,7 +949,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
           continue;
         }
 
-        const activeStart = period.start < start ? start : period.start;
+        const activeStart = period.start < accrualStart ? accrualStart : period.start;
         if (activeEnd < activeStart) {
           continue;
         }
@@ -1339,7 +1413,10 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
     if (item.kind === 'SCHEDULED_ACCRUAL') {
       const tier = evaluateTierForDate(item.date, item.isoDate);
-      const segments: AccrualSegment[] = rules.policy.prorateTenureChanges
+      // A grant uses the tier on the grant date for the whole year
+      const splitsByTier =
+        rules.policy.prorateTenureChanges && rules.policy.accrualFrequency !== 'ANNUAL_GRANT';
+      const segments: AccrualSegment[] = splitsByTier
         ? splitByTier(item.fteSegments, unpaidLeaves, tierOn)
         : item.fteSegments.map((segment) => ({ ...segment, tier }));
 

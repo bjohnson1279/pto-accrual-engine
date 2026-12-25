@@ -122,10 +122,10 @@ export interface AccrualPeriod {
  * Generates deterministic accrual periods overlapping [hireDate, endDate].
  */
 export function generateAccrualPeriods(
-  frequency: 'PER_PAY_PERIOD_BIWEEKLY' | 'SEMI_MONTHLY' | 'MONTHLY',
+  frequency: 'WEEKLY' | 'PER_PAY_PERIOD_BIWEEKLY' | 'SEMI_MONTHLY' | 'MONTHLY' | 'QUARTERLY',
   hireDate: DateTime<true>,
   endDate: DateTime<true>,
-  biweeklyAnchorDate?: IsoDate,
+  payPeriodAnchorDate?: IsoDate,
 ): AccrualPeriod[] {
   const periods: AccrualPeriod[] = [];
 
@@ -136,6 +136,16 @@ export function generateAccrualPeriods(
       const periodEnd = cursor.endOf('month').startOf('day') as DateTime<true>;
       periods.push({ start: periodStart, end: periodEnd, periodsPerYear: 12 });
       cursor = cursor.plus({ months: 1 }).startOf('month') as DateTime<true>;
+    }
+    return periods;
+  }
+
+  if (frequency === 'QUARTERLY') {
+    let cursor = hireDate.startOf('quarter') as DateTime<true>;
+    while (cursor <= endDate) {
+      const periodEnd = cursor.endOf('quarter').startOf('day') as DateTime<true>;
+      periods.push({ start: cursor, end: periodEnd, periodsPerYear: 4 });
+      cursor = cursor.plus({ months: 3 }) as DateTime<true>;
     }
     return periods;
   }
@@ -160,23 +170,26 @@ export function generateAccrualPeriods(
     return periods;
   }
 
-  // PER_PAY_PERIOD_BIWEEKLY: 14-day periods anchored to biweeklyAnchorDate or Jan 1 of hire year
-  const anchor = biweeklyAnchorDate
-    ? parseIsoDate(biweeklyAnchorDate, 'biweeklyAnchorDate')
+  // WEEKLY and PER_PAY_PERIOD_BIWEEKLY: 7 or 14-day periods anchored to the given date or Jan 1 of hire year
+  const isWeekly = frequency === 'WEEKLY';
+  const periodDays = isWeekly ? 7 : 14;
+  const periodsPerYear = isWeekly ? 52 : 26;
+  const anchor = payPeriodAnchorDate
+    ? parseIsoDate(payPeriodAnchorDate, isWeekly ? 'weeklyAnchorDate' : 'biweeklyAnchorDate')
     : (DateTime.utc(hireDate.year, 1, 1) as DateTime<true>);
 
-  // Align cursor to the first 14-day period whose end >= hireDate
+  // Align cursor to the first period whose end >= hireDate
   const diffFromAnchor = Math.floor(hireDate.diff(anchor, 'days').days);
-  const offsetPeriods = Math.floor(diffFromAnchor / 14);
-  let cursor = anchor.plus({ days: offsetPeriods * 14 }) as DateTime<true>;
+  const offsetPeriods = Math.floor(diffFromAnchor / periodDays);
+  let cursor = anchor.plus({ days: offsetPeriods * periodDays }) as DateTime<true>;
 
   while (cursor <= endDate) {
     const periodStart = cursor;
-    const periodEnd = cursor.plus({ days: 13 }) as DateTime<true>;
+    const periodEnd = cursor.plus({ days: periodDays - 1 }) as DateTime<true>;
     if (periodEnd >= hireDate && periodStart <= endDate) {
-      periods.push({ start: periodStart, end: periodEnd, periodsPerYear: 26 });
+      periods.push({ start: periodStart, end: periodEnd, periodsPerYear });
     }
-    cursor = cursor.plus({ days: 14 }) as DateTime<true>;
+    cursor = cursor.plus({ days: periodDays }) as DateTime<true>;
   }
 
   return periods;
