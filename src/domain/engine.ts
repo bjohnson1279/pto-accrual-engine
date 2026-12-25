@@ -8,6 +8,7 @@ import {
   getAnniversaryDateForYear,
   inclusiveDaysBetween,
   parseIsoDate,
+  tenureMilestoneDate,
   type IsoDate,
   type LeapYearAnniversaryRule,
 } from './dates.js';
@@ -121,6 +122,7 @@ interface FteSegment {
   start: DateTime<true>;
   end: DateTime<true>;
   days: number;
+  unpaidLeaveDays: number;
   fteRatio: number;
 }
 
@@ -172,6 +174,7 @@ function buildFteTimeline(employee: EmployeeProfile, hireDate: DateTime<true>): 
 /** Splits the inclusive range [start, end] wherever the FTE ratio changes. */
 function splitByFte(
   timeline: readonly FteSpan[],
+  leaves: readonly UnpaidLeave[],
   start: DateTime<true>,
   end: DateTime<true>,
 ): FteSegment[] {
@@ -186,6 +189,7 @@ function splitByFte(
         start: segmentStart,
         end: segmentEnd,
         days: inclusiveDaysBetween(segmentStart, segmentEnd),
+        unpaidLeaveDays: countUnpaidLeaveDays(leaves, segmentStart, segmentEnd),
         fteRatio: span.fteRatio,
       });
     }
@@ -200,9 +204,25 @@ interface AccrualSegment extends FteSegment {
 /** Splits segments on the day a new tenure tier is reached. */
 function splitByTier(
   segments: readonly FteSegment[],
+  leaves: readonly UnpaidLeave[],
   tierOn: (date: DateTime<true>) => TenureTier,
 ): AccrualSegment[] {
   const result: AccrualSegment[] = [];
+  const pushPart = (
+    segment: FteSegment,
+    start: DateTime<true>,
+    end: DateTime<true>,
+    tier: TenureTier,
+  ): void => {
+    result.push({
+      start,
+      end,
+      days: inclusiveDaysBetween(start, end),
+      unpaidLeaveDays: countUnpaidLeaveDays(leaves, start, end),
+      fteRatio: segment.fteRatio,
+      tier,
+    });
+  };
   for (const segment of segments) {
     const lastTier = tierOn(segment.end);
     let start = segment.start;
@@ -213,14 +233,86 @@ function splitByTier(
       while (tierOn(next) === tier) {
         next = next.plus({ days: 1 }) as DateTime<true>;
       }
-      const end = next.minus({ days: 1 }) as DateTime<true>;
-      result.push({ ...segment, start, end, days: inclusiveDaysBetween(start, end), tier });
+      pushPart(segment, start, next.minus({ days: 1 }) as DateTime<true>, tier);
       start = next;
       tier = tierOn(start);
     }
-    result.push({ ...segment, start, days: inclusiveDaysBetween(start, segment.end), tier });
+    pushPart(segment, start, segment.end, tier);
   }
   return result;
+}
+
+interface UnpaidLeave {
+  start: DateTime<true>;
+  /** Last day of leave; undefined while the leave is open-ended. */
+  end?: DateTime<true>;
+}
+
+function buildUnpaidLeaves(employee: EmployeeProfile, hireDate: DateTime<true>): UnpaidLeave[] {
+  const leaves: UnpaidLeave[] = [];
+  let previousDate = hireDate;
+  let current: UnpaidLeave | undefined;
+  for (const change of employee.statusChanges ?? []) {
+    const start = parseChangeDate('statusChanges', change.effectiveDate, hireDate, previousDate);
+    previousDate = start;
+    if (change.status === 'UNPAID_LEAVE' && !current) {
+      current = { start };
+      leaves.push(current);
+    } else if (change.status === 'ACTIVE' && current) {
+      current.end = start.minus({ days: 1 }) as DateTime<true>;
+      current = undefined;
+    }
+  }
+  return leaves;
+}
+
+/** Counts unpaid leave days in the inclusive range [start, end]. */
+function countUnpaidLeaveDays(
+  leaves: readonly UnpaidLeave[],
+  start: DateTime<true>,
+  end: DateTime<true>,
+): number {
+  let days = 0;
+  for (const leave of leaves) {
+    const from = leave.start > start ? leave.start : start;
+    const to = leave.end && leave.end < end ? leave.end : end;
+    if (from <= to) {
+      days += inclusiveDaysBetween(from, to);
+    }
+  }
+  return days;
+}
+
+/**
+ * Completed tenure months when unpaid leave does not count: each day of leave
+ * taken before a milestone moves that milestone back by one day.
+ */
+function tenureMonthsExcludingLeave(
+  leaves: readonly UnpaidLeave[],
+  hireDate: DateTime<true>,
+  date: DateTime<true>,
+  leapYearRule: LeapYearAnniversaryRule,
+): number {
+  const isReached = (months: number): boolean => {
+    let milestone = tenureMilestoneDate(hireDate, months, leapYearRule);
+    for (const leave of leaves) {
+      if (leave.start >= milestone) {
+        break;
+      }
+      if (!leave.end) {
+        return false;
+      }
+      const leaveDays = inclusiveDaysBetween(leave.start, leave.end);
+      milestone = milestone.plus({ days: leaveDays }) as DateTime<true>;
+    }
+    return milestone <= date;
+  };
+
+  let months = completedTenureMonths(hireDate, date, leapYearRule);
+  while (months > 0 && !isReached(months)) {
+    months -= 1;
+  }
+  return months;
 }
 
 interface ScheduledAccrualItem {
@@ -363,6 +455,7 @@ function validateInput(input: EvaluatePtoLedgerInput): {
   asOfDate: DateTime<true>;
   terminationDate?: DateTime<true>;
   fteTimeline: FteSpan[];
+  unpaidLeaves: UnpaidLeave[];
   policyTimeline: PolicySpan[];
 } {
   const { employee } = input;
@@ -385,6 +478,7 @@ function validateInput(input: EvaluatePtoLedgerInput): {
     asOfDate,
     terminationDate,
     fteTimeline,
+    unpaidLeaves: buildUnpaidLeaves(employee, hireDate),
     policyTimeline: buildPolicyTimeline(input, hireDate),
   };
 }
@@ -433,6 +527,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     asOfDate,
     terminationDate,
     fteTimeline,
+    unpaidLeaves,
     policyTimeline,
   } = validateInput(input);
 
@@ -655,7 +750,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         periodStart: period.start,
         periodEnd: period.end,
         activeDays,
-        fteSegments: splitByFte(fteTimeline, activeStart, activeEnd),
+        fteSegments: splitByFte(fteTimeline, unpaidLeaves, activeStart, activeEnd),
         totalPeriodDays,
         periodsPerYear: period.periodsPerYear,
       });
@@ -879,11 +974,16 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     applyCappedCredit(date, accrualHours, ruleId, 'ACCRUAL', true, note);
   };
 
+  const tenureMonthsOn = (date: DateTime<true>): number =>
+    rules.policy.excludeUnpaidLeaveFromTenure
+      ? tenureMonthsExcludingLeave(unpaidLeaves, hireDate, date, rules.leapYearRule)
+      : completedTenureMonths(hireDate, date, rules.leapYearRule);
+
   const tierOn = (date: DateTime<true>): TenureTier =>
-    selectTenureTier(rules.sortedTiers, completedTenureMonths(hireDate, date, rules.leapYearRule));
+    selectTenureTier(rules.sortedTiers, tenureMonthsOn(date));
 
   const evaluateTierForDate = (dateDt: DateTime<true>, dateIso: IsoDate): TenureTier => {
-    const months = completedTenureMonths(hireDate, dateDt, rules.leapYearRule);
+    const months = tenureMonthsOn(dateDt);
     const tier = selectTenureTier(rules.sortedTiers, months);
     if (lastTierMinMonths !== null && tier.minMonths !== lastTierMinMonths) {
       const prevTier = rules.sortedTiers.find((t) => t.minMonths === lastTierMinMonths);
@@ -905,7 +1005,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     return tier;
   };
 
-  const handleUsage = (event: UsageEvent): void => {
+  const handleUsage = (date: DateTime<true>, event: UsageEvent): void => {
     if (event.hours < 0) {
       throw new RangeError(`USAGE event hours must be >= 0, received: ${event.hours}`);
     }
@@ -922,6 +1022,17 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
           vestingDate: formatIsoDate(vestingDate),
           waitingPeriodDays: hirePolicy.waitingPeriodDays,
         },
+      );
+      return;
+    }
+
+    if (countUnpaidLeaveDays(unpaidLeaves, date, date) > 0) {
+      pushAudit(
+        event.date,
+        'UNPAID_LEAVE_USAGE_BLOCKED',
+        'UNPAID_LEAVE',
+        `Blocked usage of ${requested.toFixed(4)}h on ${event.date}: employee is on unpaid leave`,
+        { requestedHours: requested.toNumber() },
       );
       return;
     }
@@ -1007,7 +1118,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     if (item.kind === 'SCHEDULED_ACCRUAL') {
       const tier = evaluateTierForDate(item.date, item.isoDate);
       const segments: AccrualSegment[] = rules.policy.prorateTenureChanges
-        ? splitByTier(item.fteSegments, tierOn)
+        ? splitByTier(item.fteSegments, unpaidLeaves, tierOn)
         : item.fteSegments.map((segment) => ({ ...segment, tier }));
 
       // Sum the parts unrounded, so a split period is rounded only once
@@ -1018,7 +1129,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
               new Decimal(segment.tier.annualHours)
                 .div(item.periodsPerYear)
                 .times(segment.fteRatio)
-                .times(segment.days),
+                .times(segment.days - segment.unpaidLeaveDays),
             ),
           new Decimal(0),
         )
@@ -1035,11 +1146,12 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
             item.isoDate,
             'FTE_CHANGE_PRORATION',
             'FTE_CHANGE_PRORATION',
-            `Accrued ${segment.days}/${item.totalPeriodDays} days at FTE ratio ${segment.fteRatio} for ${segmentStart}..${segmentEnd}`,
+            `Accrued ${segment.days - segment.unpaidLeaveDays}/${item.totalPeriodDays} days at FTE ratio ${segment.fteRatio} for ${segmentStart}..${segmentEnd}`,
             {
               segmentStart,
               segmentEnd,
               segmentDays: segment.days,
+              ...(segment.unpaidLeaveDays > 0 ? { unpaidLeaveDays: segment.unpaidLeaveDays } : {}),
               totalPeriodDays: item.totalPeriodDays,
               fteRatio: segment.fteRatio,
             },
@@ -1067,11 +1179,12 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
             item.isoDate,
             'TENURE_CHANGE_PRORATION',
             'TENURE_CHANGE_PRORATION',
-            `Accrued ${segment.days}/${item.totalPeriodDays} days at ${segment.tier.annualHours}h/yr (${segment.tier.minMonths}m tier) for ${segmentStart}..${segmentEnd}`,
+            `Accrued ${segment.days - segment.unpaidLeaveDays}/${item.totalPeriodDays} days at ${segment.tier.annualHours}h/yr (${segment.tier.minMonths}m tier) for ${segmentStart}..${segmentEnd}`,
             {
               segmentStart,
               segmentEnd,
               segmentDays: segment.days,
+              ...(segment.unpaidLeaveDays > 0 ? { unpaidLeaveDays: segment.unpaidLeaveDays } : {}),
               totalPeriodDays: item.totalPeriodDays,
               fteRatio: segment.fteRatio,
               minMonths: segment.tier.minMonths,
@@ -1079,6 +1192,21 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
             },
           );
         }
+      }
+
+      const unpaidLeaveDays = segments.reduce((sum, segment) => sum + segment.unpaidLeaveDays, 0);
+      if (unpaidLeaveDays > 0) {
+        pushAudit(
+          item.isoDate,
+          'UNPAID_LEAVE_NO_ACCRUAL',
+          'UNPAID_LEAVE',
+          `No accrual for ${unpaidLeaveDays}/${item.totalPeriodDays} days of unpaid leave in period ${formatIsoDate(item.periodStart)}..${formatIsoDate(item.periodEnd)}`,
+          {
+            unpaidLeaveDays,
+            totalPeriodDays: item.totalPeriodDays,
+            accrualHours: accrualHours.toNumber(),
+          },
+        );
       }
 
       if (item.activeDays < item.totalPeriodDays) {
@@ -1136,7 +1264,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         break;
       }
       case 'USAGE': {
-        handleUsage(ev as UsageEvent);
+        handleUsage(item.date, ev as UsageEvent);
         break;
       }
       case 'ADJUSTMENT': {

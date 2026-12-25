@@ -95,6 +95,23 @@ export function completedTenureMonths(
   return Math.max(0, months);
 }
 
+/**
+ * Returns the first date on which completedTenureMonths reaches `months`.
+ */
+export function tenureMilestoneDate(
+  hireDate: DateTime<true>,
+  months: number,
+  leapYearRule: LeapYearAnniversaryRule = 'FEB_28',
+): DateTime<true> {
+  // Luxon clamps to the last day of a shorter month, as completedTenureMonths does
+  const date = hireDate.plus({ months }) as DateTime<true>;
+  const isMissingLeapDay =
+    hireDate.month === 2 && hireDate.day === 29 && date.month === 2 && !isLeapYear(date.year);
+  return isMissingLeapDay && leapYearRule === 'MAR_01'
+    ? (date.plus({ days: 1 }) as DateTime<true>)
+    : date;
+}
+
 export interface AccrualPeriod {
   start: DateTime<true>;
   end: DateTime<true>;

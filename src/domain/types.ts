@@ -26,6 +26,14 @@ export interface FteChange {
   fteRatio: number;
 }
 
+export type EmploymentStatus = 'ACTIVE' | 'UNPAID_LEAVE';
+
+export interface StatusChange {
+  /** First day the new status applies. */
+  effectiveDate: IsoDate;
+  status: EmploymentStatus;
+}
+
 export interface EmployeeProfile {
   employeeId: string;
   hireDate: IsoDate;
@@ -34,6 +42,11 @@ export interface EmployeeProfile {
   fteRatio?: number;
   /** Later FTE changes, in strictly ascending date order and all after hireDate. */
   fteChanges?: FteChange[];
+  /**
+   * Moves into and out of unpaid leave, in strictly ascending date order and all after hireDate.
+   * Employees are ACTIVE from the hire date.
+   */
+  statusChanges?: StatusChange[];
 }
 
 export interface PtoPolicy {
@@ -51,6 +64,8 @@ export interface PtoPolicy {
    * Default false: the tier at the end of the period applies to the whole period.
    */
   prorateTenureChanges?: boolean;
+  /** Whether days of unpaid leave push back later tenure tiers (default false: leave counts as tenure). */
+  excludeUnpaidLeaveFromTenure?: boolean;
   /** Optional ceiling on available balance; accrual clips cleanly at this cap. */
   maxBalanceCapHours?: number;
   /** Optional max hours rolled into the new policy year; excess expires explicitly. */
@@ -180,7 +195,9 @@ export type AuditCode =
   | 'OVERDRAFT_ALLOWED'
   | 'POST_TERMINATION_EVENT_IGNORED'
   | 'DUPLICATE_EVENT_IGNORED'
-  | 'POLICY_CHANGED';
+  | 'POLICY_CHANGED'
+  | 'UNPAID_LEAVE_NO_ACCRUAL'
+  | 'UNPAID_LEAVE_USAGE_BLOCKED';
 
 export interface AuditEntry {
   date: IsoDate;

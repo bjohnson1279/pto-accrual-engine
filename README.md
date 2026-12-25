@@ -113,6 +113,23 @@ By default, a tenure tier reached partway through an accrual period applies to t
 
 `effectiveDate` is the first day of the new ratio. When a change falls inside an accrual period, each part accrues by its share of days and the total is rounded once. The ledger still has one entry for the period, and the audit trail has one `FTE_CHANGE_PRORATION` row per part. Changes must be in ascending date order and after the hire date. `HOURS_WORKED` accrual ignores FTE.
 
+## Unpaid Leave
+
+Use `employee.statusChanges` for moves into and out of unpaid leave. Each `effectiveDate` is the first day of the new status, so the `ACTIVE` date is the day the employee returns:
+
+```json
+"statusChanges": [
+  { "effectiveDate": "2025-03-11", "status": "UNPAID_LEAVE" },
+  { "effectiveDate": "2025-05-21", "status": "ACTIVE" }
+]
+```
+
+- Scheduled accrual stops on leave days, pro-rated by day, and the balance is kept.
+- Usage dated during leave is blocked and audited as `UNPAID_LEAVE_USAGE_BLOCKED`.
+- `ACCRUAL` events are still credited during leave, since they record hours supplied by the caller.
+- Carryover resets, expirations and the waiting period stay on schedule.
+- Leave counts toward tenure. Set `"excludeUnpaidLeaveFromTenure": true` in the policy to move each later tenure tier back one day per day of leave. Anniversary resets still use the original hire date.
+
 ## Policy Changes
 
 `policy` applies from the hire date. Add later changes with the top-level `policyChanges`, each carrying the complete new policy:

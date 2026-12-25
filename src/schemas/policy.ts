@@ -47,6 +47,7 @@ export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
         { message: 'tenureTiers must be strictly sorted by minMonths ascending' },
       ),
     prorateTenureChanges: z.boolean().optional(),
+    excludeUnpaidLeaveFromTenure: z.boolean().optional(),
     maxBalanceCapHours: z.number().min(0).optional(),
     carryoverCapHours: z.number().min(0).optional(),
     allowNegativeBalance: z.boolean(),
@@ -71,12 +72,18 @@ export const FteChangeSchema = z.strictObject({
   fteRatio: z.number().min(0).max(1),
 });
 
+export const StatusChangeSchema = z.strictObject({
+  effectiveDate: ISO_DATE_SCHEMA,
+  status: z.enum(['ACTIVE', 'UNPAID_LEAVE']),
+});
+
 export const EmployeeProfileSchema: z.ZodType<EmployeeProfile> = z.object({
   employeeId: z.string().min(1),
   hireDate: ISO_DATE_SCHEMA,
   terminationDate: ISO_DATE_SCHEMA.optional(),
   fteRatio: z.number().min(0).max(1).optional(),
   fteChanges: z.array(FteChangeSchema).optional(),
+  statusChanges: z.array(StatusChangeSchema).optional(),
 });
 
 export const LeaveEventSchema: z.ZodType<LeaveEvent> = z.discriminatedUnion('type', [

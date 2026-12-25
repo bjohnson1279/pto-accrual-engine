@@ -9,6 +9,7 @@ export {
   PtoPolicySchema,
   ResetBasisSchema,
   RoundingModeSchema,
+  StatusChangeSchema,
   TenureTierSchema,
   WaitingPeriodModeSchema,
   parseEvaluatePtoLedgerInput,
