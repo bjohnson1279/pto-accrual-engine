@@ -92,6 +92,30 @@ describe('Zod policy & input schemas', () => {
     expect(parse(policy).policyChanges).toHaveLength(1);
     expect(() => parse({ ...policy, carryoverCap: 40 })).toThrow(/carryoverCap/);
   });
+
+  it('accepts unpaid leave status changes and rejects unsupported statuses', () => {
+    const parse = (status: string) =>
+      parseEvaluatePtoLedgerInput({
+        employee: {
+          employeeId: 'e1',
+          hireDate: '2025-01-01',
+          statusChanges: [{ effectiveDate: '2025-03-01', status }],
+        },
+        policy: {
+          accrualFrequency: 'MONTHLY',
+          resetBasis: 'CALENDAR_YEAR',
+          waitingPeriodDays: 0,
+          tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+          excludeUnpaidLeaveFromTenure: true,
+          allowNegativeBalance: false,
+          maxOverdraftHours: 0,
+        },
+        events: [],
+        asOfDate: '2025-12-31',
+      });
+    expect(parse('UNPAID_LEAVE').employee.statusChanges).toHaveLength(1);
+    expect(() => parse('TERMINATED')).toThrow(/statusChanges/);
+  });
 });
 
 describe('Strict Zero-I/O boundary in src/domain/', () => {
