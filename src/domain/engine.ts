@@ -1042,6 +1042,8 @@ export function simulateLedger(input: EvaluatePtoLedgerInput): LedgerSimulation 
   let pendingVesting = Hours.zero();
   // The part of currentBalance that has a use-by date, soonest first
   let carriedLots: Array<{ hours: Hours; expiresOn: DateTime<true> }> = [];
+  // The latest ANNUAL_GRANT of this employment, as credited after caps
+  let latestGrant: { hours: Hours; days: number; end: DateTime<true> } | undefined;
   let ytdAccrued = Hours.zero();
   let ytdUsed = Hours.zero();
   let ytdExpired = Hours.zero();
@@ -1466,12 +1468,55 @@ export function simulateLedger(input: EvaluatePtoLedgerInput): LedgerSimulation 
     return true;
   };
 
-  const handleTermination = (date: IsoDate): void => {
+  /** Takes the part of the latest grant that covers the days after termination off the balance. */
+  const removeUnearnedGrant = (terminationDate: DateTime<true>): void => {
+    // A grant still in the waiting period is not part of the balance
+    if (!latestGrant || !vested || latestGrant.end <= terminationDate) {
+      return;
+    }
+    const unearnedDays = inclusiveDaysBetween(terminationDate, latestGrant.end) - 1;
+    const unearned = Hours.from(
+      new Decimal(latestGrant.hours.toNumber()).times(unearnedDays).div(latestGrant.days),
+      rules.roundingMode,
+    );
+    const removed = Hours.min(unearned, currentBalance);
+    if (!removed.isPositive()) {
+      return;
+    }
+    const date = formatIsoDate(terminationDate);
+    const earnedDays = latestGrant.days - unearnedDays;
+    currentBalance = currentBalance.sub(removed, rules.roundingMode);
+    ytdExpired = ytdExpired.add(removed, rules.roundingMode);
+    pushEntry(date, 'EXPIRATION', removed.neg(), currentBalance, 'UNEARNED_GRANT_REMOVED');
+    pushAudit(
+      date,
+      'UNEARNED_GRANT_REMOVED',
+      'UNEARNED_GRANT_REMOVED',
+      `Removed ${removed.toFixed(4)}h of grant not earned by termination (${earnedDays}/${latestGrant.days} days earned)`,
+      {
+        grantHours: latestGrant.hours.toNumber(),
+        earnedDays,
+        grantDays: latestGrant.days,
+        unearnedHours: unearned.toNumber(),
+        removedHours: removed.toNumber(),
+      },
+    );
+  };
+
+  const handleTermination = (terminationDate: DateTime<true>): void => {
+    const date = formatIsoDate(terminationDate);
     // Use-by dates end with the employment
     carriedLots = [];
     const action = rules.policy.terminationBalanceAction ?? 'RETAIN';
     if (action === 'RETAIN' || !currentBalance.isPositive()) {
       return;
+    }
+
+    if (action === 'PAY_OUT' && rules.policy.payOutEarnedGrantOnly) {
+      removeUnearnedGrant(terminationDate);
+      if (!currentBalance.isPositive()) {
+        return;
+      }
     }
 
     const settled = currentBalance;
@@ -1493,6 +1538,7 @@ export function simulateLedger(input: EvaluatePtoLedgerInput): LedgerSimulation 
 
   const handleRehire = ({ isoDate: date, employment: next, previousEnd }: RehireItem): void => {
     employment = next;
+    latestGrant = undefined;
     waitingPeriod = waitingPeriodFor(next);
     vested = waitingPeriod.waitingPeriodDays === 0;
     lastTierMinMonths = null;
@@ -1553,7 +1599,7 @@ export function simulateLedger(input: EvaluatePtoLedgerInput): LedgerSimulation 
     }
 
     if (item.kind === 'TERMINATION') {
-      handleTermination(item.isoDate);
+      handleTermination(item.date);
       continue;
     }
 
@@ -1683,7 +1729,17 @@ export function simulateLedger(input: EvaluatePtoLedgerInput): LedgerSimulation 
       }
 
       const ruleId = `ACCRUAL_${rules.policy.accrualFrequency}_T${tier.minMonths}M`;
+      const heldBefore = currentBalance.add(pendingVesting, rules.roundingMode);
       handleAccrualAmount(item.isoDate, accrualHours, ruleId);
+      if (rules.policy.accrualFrequency === 'ANNUAL_GRANT') {
+        latestGrant = {
+          hours: currentBalance
+            .add(pendingVesting, rules.roundingMode)
+            .sub(heldBefore, rules.roundingMode),
+          days: item.activeDays,
+          end: item.periodEnd,
+        };
+      }
       continue;
     }
 

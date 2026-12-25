@@ -93,6 +93,11 @@ export interface PtoPolicy {
    * Many jurisdictions restrict FORFEIT.
    */
   terminationBalanceAction?: TerminationBalanceAction;
+  /**
+   * Whether PAY_OUT leaves out the part of an ANNUAL_GRANT not yet earned by the termination date,
+   * counted by days (default false: the whole balance is paid out).
+   */
+  payOutEarnedGrantOnly?: boolean;
   /** Optional ceiling on available balance; accrual clips cleanly at this cap. */
   maxBalanceCapHours?: number;
   /** Optional limit on hours accrued per policy year; accrual stops there until the next reset. */
@@ -242,6 +247,7 @@ export type AuditCode =
   | 'UNPAID_LEAVE_NO_ACCRUAL'
   | 'UNPAID_LEAVE_USAGE_BLOCKED'
   | 'TERMINATION_BALANCE_SETTLED'
+  | 'UNEARNED_GRANT_REMOVED'
   | 'REHIRED'
   | 'CARRYOVER_EXPIRED'
   | 'ANNUAL_ACCRUAL_CAP_CLIPPED'

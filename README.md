@@ -175,7 +175,7 @@ The policy year follows `resetBasis`, and the grant posts after that day's carry
 - The tenure tier and FTE ratio on the grant date set the size. Later changes do not adjust it, and `prorateTenureChanges` has no effect. Use an `ADJUSTMENT` event to correct a grant.
 - A grant due during unpaid leave, or during a `NO_ACCRUAL` waiting period, posts when that ends, pro-rated from that day. Leave that starts after the grant does not reduce it.
 - A grant covers its whole policy year. If the policy changes before then, nothing more is scheduled until that year ends.
-- Termination does not take back unused hours. `terminationBalanceAction` applies to the whole balance.
+- By default, `terminationBalanceAction` applies to the whole balance, including hours granted for the rest of the year. See [Balance at Termination](#balance-at-termination) to pay out only the earned share.
 
 ## Annual Limits
 
@@ -260,6 +260,12 @@ Use `employee.statusChanges` for moves into and out of unpaid leave. Each `effec
 | `RETAIN` (default) | The balance stays on the ledger. |
 | `PAY_OUT` | A `PAYOUT` entry takes the balance to zero. The engine works in hours, so apply the pay rate to that entry. |
 | `FORFEIT` | An `EXPIRATION` entry takes the balance to zero. Many jurisdictions restrict this. |
+
+With `PAY_OUT` and an `ANNUAL_GRANT` policy, set `"payOutEarnedGrantOnly": true` to pay out only what was earned by the termination date (default `false`):
+
+- The grant is earned evenly by day, from the grant date to the end of the policy year. Unpaid leave days count as earned.
+- The unearned share is removed first with an `EXPIRATION` entry, audited as `UNEARNED_GRANT_REMOVED`. What is left is paid out, including carried hours.
+- Used hours come out of the earned share. If the employee used more than they earned, nothing is paid out and the excess is not charged back.
 
 A negative balance is never settled. Hours still in the waiting period are not paid out or forfeited: they stay in `pendingVestingHours` for the caller to handle.
 
