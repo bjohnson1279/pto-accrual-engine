@@ -155,6 +155,22 @@ describe('Strict Zero-I/O boundary in src/domain/', () => {
     }
   });
 
+  it('requires carryoverExpiresAfterMonths to be a positive whole number', () => {
+    const parse = (carryoverExpiresAfterMonths: number) =>
+      parsePtoPolicy({
+        accrualFrequency: 'MONTHLY',
+        resetBasis: 'CALENDAR_YEAR',
+        waitingPeriodDays: 0,
+        tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+        carryoverExpiresAfterMonths,
+        allowNegativeBalance: false,
+        maxOverdraftHours: 0,
+      });
+    expect(parse(3).carryoverExpiresAfterMonths).toBe(3);
+    expect(() => parse(0)).toThrow(/carryoverExpiresAfterMonths/);
+    expect(() => parse(1.5)).toThrow(/carryoverExpiresAfterMonths/);
+  });
+
   it('accepts rehires and rejects unknown rehire fields', () => {
     const parse = (rehire: object) =>
       parseEvaluatePtoLedgerInput({

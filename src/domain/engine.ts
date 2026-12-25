@@ -519,6 +519,16 @@ function resolvePolicy(policy: PtoPolicy, start: DateTime<true>): PolicySpan {
     );
   }
 
+  const { carryoverExpiresAfterMonths } = policy;
+  if (
+    carryoverExpiresAfterMonths !== undefined &&
+    (!Number.isInteger(carryoverExpiresAfterMonths) || carryoverExpiresAfterMonths < 1)
+  ) {
+    throw new RangeError(
+      `carryoverExpiresAfterMonths must be a positive integer, received: ${carryoverExpiresAfterMonths}`,
+    );
+  }
+
   if (policy.tenureTiers.length === 0) {
     throw new RangeError('policy.tenureTiers must contain at least one tier');
   }
@@ -996,6 +1006,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   // Simulation state
   let currentBalance = Hours.zero();
   let pendingVesting = Hours.zero();
+  // The part of currentBalance that has a use-by date, soonest first
+  let carriedLots: Array<{ hours: Hours; expiresOn: DateTime<true> }> = [];
   let ytdAccrued = Hours.zero();
   let ytdUsed = Hours.zero();
   let ytdExpired = Hours.zero();
@@ -1045,6 +1057,59 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     pushEntry(date, entryType, intended, currentBalance, baseRuleId, note);
   };
 
+  /** Takes hours that leave the balance from the carried hours that expire soonest. */
+  const drawDownCarryover = (hours: Hours): void => {
+    let remaining = hours;
+    carriedLots = carriedLots.flatMap((lot) => {
+      const taken = Hours.min(lot.hours, remaining);
+      remaining = remaining.sub(taken, rules.roundingMode);
+      const left = lot.hours.sub(taken, rules.roundingMode);
+      return left.isPositive() ? [{ ...lot, hours: left }] : [];
+    });
+  };
+
+  /** Starts the use-by period of hours carried into a new policy year. */
+  const trackCarryover = (resetDate: DateTime<true>): void => {
+    const months = rules.policy.carryoverExpiresAfterMonths;
+    if (months === undefined) {
+      return;
+    }
+    // Hours carried in an earlier year keep their own date
+    const newlyCarried = carriedLots.reduce(
+      (sum, lot) => sum.sub(lot.hours, rules.roundingMode),
+      currentBalance,
+    );
+    if (newlyCarried.isPositive()) {
+      carriedLots.push({
+        hours: newlyCarried,
+        expiresOn: resetDate.plus({ months }) as DateTime<true>,
+      });
+      // A policy change can give newer hours the earlier date
+      carriedLots.sort((a, b) => a.expiresOn.toMillis() - b.expiresOn.toMillis());
+    }
+  };
+
+  /** Expires carried hours that were due by `date`, or by termination if that is earlier. */
+  const expireCarryover = (date: DateTime<true>): void => {
+    const through = employment.end && employment.end < date ? employment.end : date;
+    const due = carriedLots.filter((lot) => lot.expiresOn <= through);
+    carriedLots = carriedLots.filter((lot) => lot.expiresOn > through);
+    for (const { hours, expiresOn } of due) {
+      const isoDate = formatIsoDate(expiresOn);
+      const lastDay = formatIsoDate(expiresOn.minus({ days: 1 }) as DateTime<true>);
+      currentBalance = currentBalance.sub(hours, rules.roundingMode);
+      ytdExpired = ytdExpired.add(hours, rules.roundingMode);
+      pushEntry(isoDate, 'EXPIRATION', hours.neg(), currentBalance, 'CARRYOVER_USE_BY_DATE');
+      pushAudit(
+        isoDate,
+        'CARRYOVER_EXPIRED',
+        'CARRYOVER_USE_BY_DATE',
+        `Expired ${hours.toFixed(4)}h of carryover not used by ${lastDay}`,
+        { expiredHours: hours.toNumber(), lastDayToUse: lastDay },
+      );
+    }
+  };
+
   const handleReset = (date: IsoDate, adjustedForLeapYear: boolean, note?: string): void => {
     // New policy year begins: reset YTD counters before logging rollover expiration
     ytdAccrued = Hours.zero();
@@ -1072,6 +1137,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       if (currentBalance.gt(cap)) {
         const excess = currentBalance.sub(cap, rules.roundingMode);
         currentBalance = cap;
+        drawDownCarryover(excess);
         ytdExpired = ytdExpired.add(excess, rules.roundingMode);
 
         pushEntry(
@@ -1095,6 +1161,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         );
       }
     }
+
+    trackCarryover(parseIsoDate(date, 'resetDate'));
 
     const resetRuleId =
       rules.policy.resetBasis === 'CALENDAR_YEAR'
@@ -1285,6 +1353,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     }
 
     currentBalance = projected;
+    drawDownCarryover(requested);
     ytdUsed = ytdUsed.add(requested, rules.roundingMode);
     const isOverdraft = currentBalance.isNegative();
 
@@ -1313,6 +1382,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   };
 
   const handleTermination = (date: IsoDate): void => {
+    // Use-by dates end with the employment
+    carriedLots = [];
     const action = rules.policy.terminationBalanceAction ?? 'RETAIN';
     if (action === 'RETAIN' || !currentBalance.isPositive()) {
       return;
@@ -1375,6 +1446,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
   // 8. Execute timeline chronologically
   for (const item of timeline) {
+    expireCarryover(item.date);
+
     if (item.kind === 'POLICY_CHANGE') {
       pushAudit(
         item.isoDate,
@@ -1570,6 +1643,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         const adj = ev as AdjustmentEvent;
         const delta = Hours.from(adj.hours, rules.roundingMode);
         currentBalance = currentBalance.add(delta, rules.roundingMode);
+        if (delta.isNegative()) {
+          drawDownCarryover(delta.neg());
+        }
         pushEntry(ev.date, 'ADJUSTMENT', delta, currentBalance, 'MANUAL_ADJUSTMENT', adj.reason);
         break;
       }
@@ -1578,6 +1654,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         const requestedExp = Hours.from(Math.abs(expEv.hours), rules.roundingMode);
         const actualExp = Hours.min(Hours.max(Hours.zero(), currentBalance), requestedExp);
         currentBalance = currentBalance.sub(actualExp, rules.roundingMode);
+        drawDownCarryover(actualExp);
         ytdExpired = ytdExpired.add(actualExp, rules.roundingMode);
         pushEntry(
           ev.date,
@@ -1592,6 +1669,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     }
   }
 
+  expireCarryover(asOfDate);
+
   return {
     ledgerId,
     employeeId: employee.employeeId,
@@ -1602,6 +1681,14 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     ytdAccruedHours: ytdAccrued.toNumber(),
     ytdUsedHours: ytdUsed.toNumber(),
     ytdExpiredHours: ytdExpired.toNumber(),
+    ...(carriedLots.length > 0
+      ? {
+          expiringCarryover: carriedLots.map(({ hours, expiresOn }) => ({
+            hours: hours.toNumber(),
+            expiresOn: formatIsoDate(expiresOn),
+          })),
+        }
+      : {}),
     exact: {
       currentBalance,
       pendingVesting,

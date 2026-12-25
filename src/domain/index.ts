@@ -29,6 +29,7 @@ export type {
   LedgerEntry,
   LedgerEntryType,
   PolicyChange,
+  ExpiringCarryover,
   PtoLedgerResult,
   PtoPolicy,
   Rehire,
