@@ -142,6 +142,29 @@ Use `employee.statusChanges` for moves into and out of unpaid leave. Each `effec
 
 A negative balance is never settled. Hours still in the waiting period are not paid out or forfeited: they stay in `pendingVestingHours` for the caller to handle.
 
+## Rehires
+
+Add each later employment to `employee.rehires`. The one before it needs a `terminationDate`:
+
+```json
+"hireDate": "2023-01-01",
+"terminationDate": "2024-06-30",
+"rehires": [{ "rehireDate": "2025-02-10", "tenureStartDate": "2023-08-14", "openingBalanceHours": 16 }]
+```
+
+| Field | Default | Effect |
+|---|---|---|
+| `openingBalanceHours` | What is left on the ledger | Sets the balance on the rehire date. With `RETAIN`, the default is the full old balance. |
+| `tenureStartDate` | `rehireDate` | Tenure tiers and `HIRE_ANNIVERSARY` resets count from this date. Use an earlier date to credit prior service. |
+| `terminationDate` | None | Last day of this employment. |
+
+- Nothing accrues between employments, no carryover reset runs, and events dated there are ignored and audited as `POST_TERMINATION_EVENT_IGNORED`.
+- The ledger gets one `REHIRE` entry, and the audit trail gets a `REHIRED` row with the old and new balances.
+- A new waiting period starts. To waive it, add a `VESTING` event on the rehire date. Hours still pending from the earlier employment lapse.
+- Year-to-date totals restart if a new policy year began while the employee was away.
+- Unpaid leave ends at termination, so a rehired employee starts active.
+- A rehire dated after `asOfDate` is not applied.
+
 ## Policy Changes
 
 `policy` applies from the hire date. Add later changes with the top-level `policyChanges`, each carrying the complete new policy:
@@ -153,7 +176,7 @@ A negative balance is never settled. Hours still in the waiting period are not p
 - The old policy's last accrual period closes the day before `effectiveDate`. If the change falls mid-period, both sides are pro-rated and posted as separate entries.
 - Caps, carryover, overdraft, rounding and reset basis come from the policy in force on the day they are applied. A change dated January 1 therefore governs that day's calendar-year carryover.
 - A lower balance cap stops new accrual but never removes earned hours.
-- Waiting period settings come only from the policy at hire.
+- Waiting period settings come only from the policy in force at hire or rehire.
 - The result's `policyId` is the policy in force at `asOfDate`, or at termination if that is earlier.
 
 ## Deployment Targets

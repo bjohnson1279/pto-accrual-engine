@@ -34,10 +34,26 @@ export interface StatusChange {
   status: EmploymentStatus;
 }
 
+export interface Rehire {
+  rehireDate: IsoDate;
+  /** Last day of this employment. Required if another rehire follows. */
+  terminationDate?: IsoDate;
+  /**
+   * Date that tenure tiers and HIRE_ANNIVERSARY resets count from (default rehireDate).
+   * Use an earlier date to credit prior service.
+   */
+  tenureStartDate?: IsoDate;
+  /** Balance on the rehire date (default: whatever is left on the ledger from before). */
+  openingBalanceHours?: number;
+}
+
 export interface EmployeeProfile {
   employeeId: string;
   hireDate: IsoDate;
+  /** Last day of the first employment. */
   terminationDate?: IsoDate;
+  /** Later employments, in date order. Each must start after the previous one ended. */
+  rehires?: Rehire[];
   /** Full-time equivalent ratio between 0.0 and 1.0 from the hire date (default 1.0). */
   fteRatio?: number;
   /** Later FTE changes, in strictly ascending date order and all after hireDate. */
@@ -100,7 +116,7 @@ export type LeaveEventType =
   | 'VESTING';
 
 /** Ledger entry types: everything a caller can send, plus entries only the engine creates. */
-export type LedgerEntryType = LeaveEventType | 'PAYOUT';
+export type LedgerEntryType = LeaveEventType | 'PAYOUT' | 'REHIRE';
 
 export interface AccrualEvent {
   /** Idempotency key, unique across all events: exact repeats are ignored, conflicting reuse throws. */
@@ -163,7 +179,7 @@ export type LeaveEvent =
 export interface PolicyChange {
   /** First day the new policy applies. */
   effectiveDate: IsoDate;
-  /** The complete new policy. Waiting period settings are ignored: those come from the policy at hire. */
+  /** The complete new policy. Its waiting period settings only affect employees hired or rehired under it. */
   policy: PtoPolicy;
 }
 
@@ -208,7 +224,8 @@ export type AuditCode =
   | 'POLICY_CHANGED'
   | 'UNPAID_LEAVE_NO_ACCRUAL'
   | 'UNPAID_LEAVE_USAGE_BLOCKED'
-  | 'TERMINATION_BALANCE_SETTLED';
+  | 'TERMINATION_BALANCE_SETTLED'
+  | 'REHIRED';
 
 export interface AuditEntry {
   date: IsoDate;

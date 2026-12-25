@@ -80,10 +80,18 @@ export const StatusChangeSchema = z.strictObject({
   status: z.enum(['ACTIVE', 'UNPAID_LEAVE']),
 });
 
+export const RehireSchema = z.strictObject({
+  rehireDate: ISO_DATE_SCHEMA,
+  terminationDate: ISO_DATE_SCHEMA.optional(),
+  tenureStartDate: ISO_DATE_SCHEMA.optional(),
+  openingBalanceHours: z.number().optional(),
+});
+
 export const EmployeeProfileSchema: z.ZodType<EmployeeProfile> = z.object({
   employeeId: z.string().min(1),
   hireDate: ISO_DATE_SCHEMA,
   terminationDate: ISO_DATE_SCHEMA.optional(),
+  rehires: z.array(RehireSchema).optional(),
   fteRatio: z.number().min(0).max(1).optional(),
   fteChanges: z.array(FteChangeSchema).optional(),
   statusChanges: z.array(StatusChangeSchema).optional(),

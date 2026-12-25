@@ -7,6 +7,7 @@ export {
   LeaveEventSchema,
   PolicyChangeSchema,
   PtoPolicySchema,
+  RehireSchema,
   ResetBasisSchema,
   RoundingModeSchema,
   StatusChangeSchema,

@@ -139,4 +139,28 @@ describe('Strict Zero-I/O boundary in src/domain/', () => {
       }
     }
   });
+
+  it('accepts rehires and rejects unknown rehire fields', () => {
+    const parse = (rehire: object) =>
+      parseEvaluatePtoLedgerInput({
+        employee: {
+          employeeId: 'e1',
+          hireDate: '2023-01-01',
+          terminationDate: '2024-06-30',
+          rehires: [{ rehireDate: '2025-02-10', ...rehire }],
+        },
+        policy: {
+          accrualFrequency: 'MONTHLY',
+          resetBasis: 'CALENDAR_YEAR',
+          waitingPeriodDays: 0,
+          tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+          allowNegativeBalance: false,
+          maxOverdraftHours: 0,
+        },
+        events: [],
+        asOfDate: '2025-12-31',
+      });
+    expect(parse({ openingBalanceHours: 16 }).employee.rehires).toHaveLength(1);
+    expect(() => parse({ openingBalance: 16 })).toThrow(/openingBalance/);
+  });
 });

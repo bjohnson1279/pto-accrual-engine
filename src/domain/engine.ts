@@ -41,7 +41,8 @@ const EVENT_PRIORITY: Record<LeaveEventType, number> = {
 };
 
 // A new policy governs everything else on its effective date
-const POLICY_CHANGE_PRIORITY = 0;
+const POLICY_CHANGE_PRIORITY = -1;
+const REHIRE_PRIORITY = 0;
 // The final balance is settled after everything else on the termination date
 const TERMINATION_PRIORITY = 7;
 
@@ -245,22 +246,105 @@ function splitByTier(
   return result;
 }
 
+/** One continuous employment, from hire or rehire to termination. */
+interface Employment {
+  start: DateTime<true>;
+  /** Last day of employment; undefined while employed. */
+  end?: DateTime<true>;
+  /** Date that tenure and anniversary resets count from. */
+  tenureStart: DateTime<true>;
+  openingBalanceHours?: number;
+}
+
+function buildEmployments(employee: EmployeeProfile, hireDate: DateTime<true>): Employment[] {
+  const parseEnd = (
+    terminationDate: IsoDate | undefined,
+    fieldName: string,
+    start: DateTime<true>,
+    startName: string,
+  ): DateTime<true> | undefined => {
+    if (!terminationDate) {
+      return undefined;
+    }
+    const end = parseIsoDate(terminationDate, fieldName);
+    if (end < start) {
+      throw new RangeError(
+        `terminationDate (${terminationDate}) cannot precede ${startName} (${formatIsoDate(start)})`,
+      );
+    }
+    return end;
+  };
+
+  const employments: Employment[] = [
+    {
+      start: hireDate,
+      end: parseEnd(employee.terminationDate, 'employee.terminationDate', hireDate, 'hireDate'),
+      tenureStart: hireDate,
+    },
+  ];
+  for (const rehire of employee.rehires ?? []) {
+    const start = parseIsoDate(rehire.rehireDate, 'rehires.rehireDate');
+    const previousEnd = employments.at(-1)!.end;
+    if (!previousEnd) {
+      throw new RangeError(
+        `rehireDate (${rehire.rehireDate}) requires a terminationDate on the employment before it`,
+      );
+    }
+    if (start <= previousEnd) {
+      throw new RangeError(
+        `rehireDate (${rehire.rehireDate}) must be after the previous terminationDate (${formatIsoDate(previousEnd)})`,
+      );
+    }
+    const tenureStart = rehire.tenureStartDate
+      ? parseIsoDate(rehire.tenureStartDate, 'rehires.tenureStartDate')
+      : start;
+    if (tenureStart > start) {
+      throw new RangeError(
+        `tenureStartDate (${rehire.tenureStartDate}) cannot be after rehireDate (${rehire.rehireDate})`,
+      );
+    }
+    employments.push({
+      start,
+      end: parseEnd(rehire.terminationDate, 'rehires.terminationDate', start, 'rehireDate'),
+      tenureStart,
+      openingBalanceHours: rehire.openingBalanceHours,
+    });
+  }
+  return employments;
+}
+
+/** Returns the latest employment that started by `date`, or the first one for earlier dates. */
+function employmentOn(employments: readonly Employment[], date: DateTime<true>): Employment {
+  return employments.filter((employment) => employment.start <= date).at(-1) ?? employments[0]!;
+}
+
 interface UnpaidLeave {
   start: DateTime<true>;
   /** Last day of leave; undefined while the leave is open-ended. */
   end?: DateTime<true>;
 }
 
-function buildUnpaidLeaves(employee: EmployeeProfile, hireDate: DateTime<true>): UnpaidLeave[] {
+/** Builds leave periods. Termination ends a leave, so a rehire always starts active. */
+function buildUnpaidLeaves(
+  employee: EmployeeProfile,
+  employments: readonly Employment[],
+): UnpaidLeave[] {
+  const { start: hireDate } = employments[0]!;
   const leaves: UnpaidLeave[] = [];
   let previousDate = hireDate;
   let current: UnpaidLeave | undefined;
   for (const change of employee.statusChanges ?? []) {
     const start = parseChangeDate('statusChanges', change.effectiveDate, hireDate, previousDate);
     previousDate = start;
+    if (current?.end && current.end < start) {
+      current = undefined;
+    }
     if (change.status === 'UNPAID_LEAVE' && !current) {
-      current = { start };
-      leaves.push(current);
+      const employment = employmentOn(employments, start);
+      if (!employment.end || start <= employment.end) {
+        current = { start, end: employment.end };
+        leaves.push(current);
+      }
     } else if (change.status === 'ACTIVE' && current) {
       current.end = start.minus({ days: 1 }) as DateTime<true>;
       current = undefined;
@@ -292,26 +376,30 @@ function countUnpaidLeaveDays(
  */
 function tenureMonthsExcludingLeave(
   leaves: readonly UnpaidLeave[],
-  hireDate: DateTime<true>,
+  tenureStart: DateTime<true>,
   date: DateTime<true>,
   leapYearRule: LeapYearAnniversaryRule,
 ): number {
   const isReached = (months: number): boolean => {
-    let milestone = tenureMilestoneDate(hireDate, months, leapYearRule);
+    let milestone = tenureMilestoneDate(tenureStart, months, leapYearRule);
     for (const leave of leaves) {
+      if (leave.end && leave.end < tenureStart) {
+        continue;
+      }
       if (leave.start >= milestone) {
         break;
       }
       if (!leave.end) {
         return false;
       }
-      const leaveDays = inclusiveDaysBetween(leave.start, leave.end);
+      const countedFrom = leave.start > tenureStart ? leave.start : tenureStart;
+      const leaveDays = inclusiveDaysBetween(countedFrom, leave.end);
       milestone = milestone.plus({ days: leaveDays }) as DateTime<true>;
     }
     return milestone <= date;
   };
 
-  let months = completedTenureMonths(hireDate, date, leapYearRule);
+  let months = completedTenureMonths(tenureStart, date, leapYearRule);
   while (months > 0 && !isReached(months)) {
     months -= 1;
   }
@@ -358,6 +446,16 @@ interface PolicyChangeItem {
   span: PolicySpan;
 }
 
+interface RehireItem {
+  kind: 'REHIRE';
+  date: DateTime<true>;
+  isoDate: IsoDate;
+  priority: number;
+  order: number;
+  employment: Employment;
+  previousEnd: DateTime<true>;
+}
+
 interface TerminationItem {
   kind: 'TERMINATION';
   date: DateTime<true>;
@@ -380,6 +478,7 @@ type TimelineItem =
   | ScheduledResetItem
   | ScheduledVestingItem
   | PolicyChangeItem
+  | RehireItem
   | TerminationItem
   | UserEventItem;
 
@@ -465,7 +564,7 @@ function buildPolicyTimeline(input: EvaluatePtoLedgerInput, hireDate: DateTime<t
 function validateInput(input: EvaluatePtoLedgerInput): {
   hireDate: DateTime<true>;
   asOfDate: DateTime<true>;
-  terminationDate?: DateTime<true>;
+  employments: Employment[];
   fteTimeline: FteSpan[];
   unpaidLeaves: UnpaidLeave[];
   policyTimeline: PolicySpan[];
@@ -473,24 +572,15 @@ function validateInput(input: EvaluatePtoLedgerInput): {
   const { employee } = input;
   const hireDate = parseIsoDate(employee.hireDate, 'employee.hireDate');
   const asOfDate = parseIsoDate(input.asOfDate, 'asOfDate');
-  const terminationDate = employee.terminationDate
-    ? parseIsoDate(employee.terminationDate, 'employee.terminationDate')
-    : undefined;
-
-  if (terminationDate && terminationDate < hireDate) {
-    throw new RangeError(
-      `terminationDate (${employee.terminationDate}) cannot precede hireDate (${employee.hireDate})`,
-    );
-  }
-
+  const employments = buildEmployments(employee, hireDate);
   const fteTimeline = buildFteTimeline(employee, hireDate);
 
   return {
     hireDate,
     asOfDate,
-    terminationDate,
+    employments,
     fteTimeline,
-    unpaidLeaves: buildUnpaidLeaves(employee, hireDate),
+    unpaidLeaves: buildUnpaidLeaves(employee, employments),
     policyTimeline: buildPolicyTimeline(input, hireDate),
   };
 }
@@ -527,6 +617,23 @@ function buildResetDates(
   return resets;
 }
 
+/** Whether a new policy year began after `previousEnd`, up to and including the rehire date. */
+function hasNewPolicyYear(
+  rules: PolicySpan,
+  previousEnd: DateTime<true>,
+  { start, tenureStart }: Employment,
+): boolean {
+  if (rules.policy.resetBasis === 'CALENDAR_YEAR') {
+    return start.year > previousEnd.year;
+  }
+  return (
+    tenureStart > previousEnd ||
+    buildResetDates(rules.policy, tenureStart, start, rules.leapYearRule).some(
+      (reset) => reset.date > previousEnd,
+    )
+  );
+}
+
 /**
  * Pure, deterministic, zero-I/O PTO ledger evaluator.
  * Simulates scheduled accruals, waiting-period vesting, tenure-tier cliffs,
@@ -537,7 +644,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   const {
     hireDate,
     asOfDate,
-    terminationDate,
+    employments,
     fteTimeline,
     unpaidLeaves,
     policyTimeline,
@@ -545,8 +652,6 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
   const ledgerId = computeLedgerId(input);
   const { employee, events } = input;
-  // Waiting period settings always come from the policy at hire
-  const hirePolicy = input.policy;
   // Policy in force at the current point of the simulation
   let rules = policyTimeline[0]!;
   const duplicateEvents = findDuplicateEvents(events);
@@ -575,15 +680,22 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     };
   }
 
-  const effectiveEnd =
-    terminationDate && terminationDate < asOfDate ? terminationDate : asOfDate;
+  const startedEmployments = employments.filter(({ start }) => start <= asOfDate);
+  const lastEnd = startedEmployments.at(-1)!.end;
+  const effectiveEnd = lastEnd && lastEnd < asOfDate ? lastEnd : asOfDate;
 
-  const vestingDate =
-    hirePolicy.waitingPeriodDays > 0
-      ? (hireDate.plus({ days: hirePolicy.waitingPeriodDays }) as DateTime<true>)
-      : hireDate;
-
-  const waitingPeriodMode = hirePolicy.waitingPeriodMode ?? 'PENDING_ACCRUAL';
+  // Waiting period settings always come from the policy in force at hire or rehire
+  const waitingPeriodFor = (employment: Employment) => {
+    const { policy } = policyTimeline.filter(({ start }) => start <= employment.start).at(-1)!;
+    return {
+      waitingPeriodDays: policy.waitingPeriodDays,
+      waitingPeriodMode: policy.waitingPeriodMode ?? 'PENDING_ACCRUAL',
+      vestingDate: employment.start.plus({ days: policy.waitingPeriodDays }) as DateTime<true>,
+    };
+  };
+  // Employment and waiting period at the current point of the simulation
+  let employment = employments[0]!;
+  let waitingPeriod = waitingPeriodFor(employment);
 
   const timeline: TimelineItem[] = [];
   let orderCounter = 0;
@@ -633,15 +745,17 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     if (eventDt > asOfDate) {
       continue;
     }
-    if (terminationDate && eventDt > terminationDate) {
+    const employmentEnd = employmentOn(employments, eventDt).end;
+    if (employmentEnd && eventDt > employmentEnd) {
+      const terminationDate = formatIsoDate(employmentEnd);
       pushAudit(
         event.date,
         'POST_TERMINATION_EVENT_IGNORED',
         'TERMINATION_BOUNDARY',
-        `Ignored ${event.type} event on ${event.date} after terminationDate ${employee.terminationDate}`,
+        `Ignored ${event.type} event on ${event.date} after terminationDate ${terminationDate}`,
         {
           eventType: event.type,
-          terminationDate: employee.terminationDate!,
+          terminationDate,
         },
       );
       continue;
@@ -672,12 +786,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     });
   }
 
-  // 2. Generate policy changes, and carryover resets on the basis in force at the time
-  for (const span of policyTimeline) {
-    if (span.start > effectiveEnd) {
-      break;
-    }
-    if (span !== policyTimeline[0]) {
+  // 2. Generate policy changes
+  for (const span of policyTimeline.slice(1)) {
+    if (span.start <= effectiveEnd) {
       timeline.push({
         kind: 'POLICY_CHANGE',
         date: span.start,
@@ -687,28 +798,28 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         span,
       });
     }
-
-    const resets = buildResetDates(span.policy, hireDate, effectiveEnd, span.leapYearRule);
-    for (const reset of resets) {
-      const iso = formatIsoDate(reset.date);
-      const isInForce = reset.date >= span.start && (!span.end || reset.date <= span.end);
-      if (isInForce && !explicitResetDates.has(iso)) {
-        timeline.push({
-          kind: 'SCHEDULED_RESET',
-          date: reset.date,
-          isoDate: iso,
-          priority: EVENT_PRIORITY.CARRYOVER_RESET,
-          order: orderCounter++,
-          adjustedForLeapYear: reset.adjustedForLeapYear,
-        });
-      }
-    }
   }
 
-  // 3. Generate scheduled vesting event if waitingPeriodDays > 0
-  if (hirePolicy.waitingPeriodDays > 0 && vestingDate <= effectiveEnd) {
+  startedEmployments.forEach((current, index) => {
+    const currentEnd = current.end && current.end < asOfDate ? current.end : asOfDate;
+
+    // 3. Generate the rehire
+    if (index > 0) {
+      timeline.push({
+        kind: 'REHIRE',
+        date: current.start,
+        isoDate: formatIsoDate(current.start),
+        priority: REHIRE_PRIORITY,
+        order: orderCounter++,
+        employment: current,
+        previousEnd: startedEmployments[index - 1]!.end!,
+      });
+    }
+
+    // 4. Generate the scheduled vesting event, if there is a waiting period
+    const { waitingPeriodDays, vestingDate } = waitingPeriodFor(current);
     const vestIso = formatIsoDate(vestingDate);
-    if (!explicitVestingDates.has(vestIso)) {
+    if (waitingPeriodDays > 0 && vestingDate <= currentEnd && !explicitVestingDates.has(vestIso)) {
       timeline.push({
         kind: 'SCHEDULED_VESTING',
         date: vestingDate,
@@ -717,68 +828,85 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         order: orderCounter++,
       });
     }
-  }
 
-  // 4. Generate scheduled periodic accrual events
-  for (const span of policyTimeline) {
-    if (span.policy.accrualFrequency === 'HOURS_WORKED' || span.start > effectiveEnd) {
-      continue;
+    for (const span of policyTimeline) {
+      // The part of this employment that the policy covers
+      const start = span.start > current.start ? span.start : current.start;
+      const closesOn =
+        span.end && (!current.end || span.end < current.end) ? span.end : current.end;
+      const end = closesOn && closesOn < asOfDate ? closesOn : asOfDate;
+      if (start > end) {
+        continue;
+      }
+
+      // 5. Generate carryover resets on the basis in force at the time
+      const resets = buildResetDates(span.policy, current.tenureStart, end, span.leapYearRule);
+      for (const reset of resets) {
+        const iso = formatIsoDate(reset.date);
+        const isCovered = reset.date >= start && reset.date > current.start;
+        if (isCovered && !explicitResetDates.has(iso)) {
+          timeline.push({
+            kind: 'SCHEDULED_RESET',
+            date: reset.date,
+            isoDate: iso,
+            priority: EVENT_PRIORITY.CARRYOVER_RESET,
+            order: orderCounter++,
+            adjustedForLeapYear: reset.adjustedForLeapYear,
+          });
+        }
+      }
+
+      // 6. Generate scheduled periodic accrual events
+      if (span.policy.accrualFrequency === 'HOURS_WORKED') {
+        continue;
+      }
+      const periods = generateAccrualPeriods(
+        span.policy.accrualFrequency,
+        start,
+        end,
+        span.policy.biweeklyAnchorDate ?? `${employee.hireDate.slice(0, 4)}-01-01`,
+      );
+
+      for (const period of periods) {
+        // A termination or policy change closes the period early, pro-rated to that day
+        const activeEnd = closesOn && closesOn < period.end ? closesOn : period.end;
+        if (activeEnd > asOfDate) {
+          // Incomplete period as of asOfDate
+          continue;
+        }
+
+        const activeStart = period.start < start ? start : period.start;
+        if (activeEnd < activeStart) {
+          continue;
+        }
+
+        timeline.push({
+          kind: 'SCHEDULED_ACCRUAL',
+          date: activeEnd,
+          isoDate: formatIsoDate(activeEnd),
+          priority: EVENT_PRIORITY.ACCRUAL,
+          order: orderCounter++,
+          periodStart: period.start,
+          periodEnd: period.end,
+          activeDays: inclusiveDaysBetween(activeStart, activeEnd),
+          fteSegments: splitByFte(fteTimeline, unpaidLeaves, activeStart, activeEnd),
+          totalPeriodDays: inclusiveDaysBetween(period.start, period.end),
+          periodsPerYear: period.periodsPerYear,
+        });
+      }
     }
-    const periods = generateAccrualPeriods(
-      span.policy.accrualFrequency,
-      span.start,
-      span.end && span.end < effectiveEnd ? span.end : effectiveEnd,
-      span.policy.biweeklyAnchorDate ?? `${employee.hireDate.slice(0, 4)}-01-01`,
-    );
 
-    for (const period of periods) {
-      // A termination or policy change closes the period early, pro-rated to that day
-      let activeEnd = period.end;
-      if (terminationDate && terminationDate < activeEnd) {
-        activeEnd = terminationDate;
-      }
-      if (span.end && span.end < activeEnd) {
-        activeEnd = span.end;
-      }
-      if (activeEnd > effectiveEnd) {
-        // Incomplete period as of asOfDate
-        continue;
-      }
-
-      const activeStart = period.start < span.start ? span.start : period.start;
-      if (activeEnd < activeStart) {
-        continue;
-      }
-
-      const totalPeriodDays = inclusiveDaysBetween(period.start, period.end);
-      const activeDays = inclusiveDaysBetween(activeStart, activeEnd);
-
+    // 7. Generate the termination settlement
+    if (current.end && current.end <= asOfDate) {
       timeline.push({
-        kind: 'SCHEDULED_ACCRUAL',
-        date: activeEnd,
-        isoDate: formatIsoDate(activeEnd),
-        priority: EVENT_PRIORITY.ACCRUAL,
+        kind: 'TERMINATION',
+        date: current.end,
+        isoDate: formatIsoDate(current.end),
+        priority: TERMINATION_PRIORITY,
         order: orderCounter++,
-        periodStart: period.start,
-        periodEnd: period.end,
-        activeDays,
-        fteSegments: splitByFte(fteTimeline, unpaidLeaves, activeStart, activeEnd),
-        totalPeriodDays,
-        periodsPerYear: period.periodsPerYear,
       });
     }
-  }
-
-  // 5. Generate the termination settlement
-  if (terminationDate && terminationDate <= asOfDate) {
-    timeline.push({
-      kind: 'TERMINATION',
-      date: terminationDate,
-      isoDate: formatIsoDate(terminationDate),
-      priority: TERMINATION_PRIORITY,
-      order: orderCounter++,
-    });
-  }
+  });
 
   // Sort timeline deterministically
   timeline.sort((a, b) => {
@@ -799,7 +927,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   let ytdExpired = Hours.zero();
   let lastTierMinMonths: number | null = null;
   // Set by the scheduled vesting date or an earlier explicit VESTING event, whichever comes first
-  let vested = hirePolicy.waitingPeriodDays === 0;
+  let vested = waitingPeriod.waitingPeriodDays === 0;
 
   const applyCappedCredit = (
     date: IsoDate,
@@ -856,7 +984,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         `LEAP_YEAR_${rules.leapYearRule}`,
         `Adjusted Feb 29 hire anniversary to ${date} in non-leap year using rule ${rules.leapYearRule}`,
         {
-          hireDate: employee.hireDate,
+          hireDate: formatIsoDate(employment.tenureStart),
           adjustedDate: date,
           rule: rules.leapYearRule,
         },
@@ -912,7 +1040,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   };
 
   const handleVesting = (date: IsoDate, note?: string): void => {
-    const wasVestedEarly = !vested && date < formatIsoDate(vestingDate);
+    const wasVestedEarly = !vested && date < formatIsoDate(waitingPeriod.vestingDate);
     vested = true;
     const pendingBefore = pendingVesting;
     if (pendingBefore.isPositive()) {
@@ -940,9 +1068,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       date,
       'VESTING_UNLOCKED',
       'PROBATION_VESTING_UNLOCK',
-      `Waiting period (${hirePolicy.waitingPeriodDays}d) ${wasVestedEarly ? 'ended early' : 'elapsed'} on ${date}; unlocked ${pendingBefore.toFixed(4)}h`,
+      `Waiting period (${waitingPeriod.waitingPeriodDays}d) ${wasVestedEarly ? 'ended early' : 'elapsed'} on ${date}; unlocked ${pendingBefore.toFixed(4)}h`,
       {
-        waitingPeriodDays: hirePolicy.waitingPeriodDays,
+        waitingPeriodDays: waitingPeriod.waitingPeriodDays,
         unlockedHours: pendingBefore.toNumber(),
       },
     );
@@ -955,15 +1083,15 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     note?: string,
   ): void => {
     if (!vested) {
-      if (waitingPeriodMode === 'NO_ACCRUAL') {
+      if (waitingPeriod.waitingPeriodMode === 'NO_ACCRUAL') {
         pushAudit(
           date,
           'WAITING_PERIOD_NO_ACCRUAL',
           'WAITING_PERIOD_NO_ACCRUAL',
-          `Skipped ${accrualHours.toFixed(4)}h accrual on ${date} during probationary waiting period (vests ${formatIsoDate(vestingDate)})`,
+          `Skipped ${accrualHours.toFixed(4)}h accrual on ${date} during probationary waiting period (vests ${formatIsoDate(waitingPeriod.vestingDate)})`,
           {
             skippedHours: accrualHours.toNumber(),
-            vestingDate: formatIsoDate(vestingDate),
+            vestingDate: formatIsoDate(waitingPeriod.vestingDate),
           },
         );
         return;
@@ -978,17 +1106,17 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         accrualHours,
         currentBalance,
         'WAITING_PERIOD_PENDING',
-        note ?? `Held in pending vesting balance until ${formatIsoDate(vestingDate)}`,
+        note ?? `Held in pending vesting balance until ${formatIsoDate(waitingPeriod.vestingDate)}`,
       );
       pushAudit(
         date,
         'WAITING_PERIOD_PENDING',
         'WAITING_PERIOD_PENDING',
-        `Accrued ${accrualHours.toFixed(4)}h into pendingVestingHours (total pending: ${pendingVesting.toFixed(4)}h) until ${formatIsoDate(vestingDate)}`,
+        `Accrued ${accrualHours.toFixed(4)}h into pendingVestingHours (total pending: ${pendingVesting.toFixed(4)}h) until ${formatIsoDate(waitingPeriod.vestingDate)}`,
         {
           accruedHours: accrualHours.toNumber(),
           pendingVestingHours: pendingVesting.toNumber(),
-          vestingDate: formatIsoDate(vestingDate),
+          vestingDate: formatIsoDate(waitingPeriod.vestingDate),
         },
       );
       return;
@@ -999,8 +1127,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
   const tenureMonthsOn = (date: DateTime<true>): number =>
     rules.policy.excludeUnpaidLeaveFromTenure
-      ? tenureMonthsExcludingLeave(unpaidLeaves, hireDate, date, rules.leapYearRule)
-      : completedTenureMonths(hireDate, date, rules.leapYearRule);
+      ? tenureMonthsExcludingLeave(unpaidLeaves, employment.tenureStart, date, rules.leapYearRule)
+      : completedTenureMonths(employment.tenureStart, date, rules.leapYearRule);
 
   const tierOn = (date: DateTime<true>): TenureTier =>
     selectTenureTier(rules.sortedTiers, tenureMonthsOn(date));
@@ -1039,11 +1167,11 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         event.date,
         'WAITING_PERIOD_USAGE_BLOCKED',
         'WAITING_PERIOD_GUARD',
-        `Blocked usage of ${requested.toFixed(4)}h on ${event.date}: employee is in ${hirePolicy.waitingPeriodDays}-day waiting period until ${formatIsoDate(vestingDate)}`,
+        `Blocked usage of ${requested.toFixed(4)}h on ${event.date}: employee is in ${waitingPeriod.waitingPeriodDays}-day waiting period until ${formatIsoDate(waitingPeriod.vestingDate)}`,
         {
           requestedHours: requested.toNumber(),
-          vestingDate: formatIsoDate(vestingDate),
-          waitingPeriodDays: hirePolicy.waitingPeriodDays,
+          vestingDate: formatIsoDate(waitingPeriod.vestingDate),
+          waitingPeriodDays: waitingPeriod.waitingPeriodDays,
         },
       );
       return;
@@ -1133,7 +1261,45 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     );
   };
 
-  // 6. Execute timeline chronologically
+  const handleRehire = ({ isoDate: date, employment: next, previousEnd }: RehireItem): void => {
+    employment = next;
+    waitingPeriod = waitingPeriodFor(next);
+    vested = waitingPeriod.waitingPeriodDays === 0;
+    lastTierMinMonths = null;
+    if (hasNewPolicyYear(rules, previousEnd, next)) {
+      ytdAccrued = Hours.zero();
+      ytdUsed = Hours.zero();
+      ytdExpired = Hours.zero();
+    }
+
+    const previousBalance = currentBalance;
+    const lapsedPending = pendingVesting;
+    pendingVesting = Hours.zero();
+    if (next.openingBalanceHours !== undefined) {
+      currentBalance = Hours.from(next.openingBalanceHours, rules.roundingMode);
+    }
+    pushEntry(
+      date,
+      'REHIRE',
+      currentBalance.sub(previousBalance, rules.roundingMode),
+      currentBalance,
+      'REHIRE_OPENING_BALANCE',
+    );
+    pushAudit(
+      date,
+      'REHIRED',
+      'REHIRE_OPENING_BALANCE',
+      `Rehired on ${date} with an opening balance of ${currentBalance.toFixed(4)}h`,
+      {
+        previousBalanceHours: previousBalance.toNumber(),
+        openingBalanceHours: currentBalance.toNumber(),
+        lapsedPendingHours: lapsedPending.toNumber(),
+        tenureStartDate: formatIsoDate(next.tenureStart),
+      },
+    );
+  };
+
+  // 8. Execute timeline chronologically
   for (const item of timeline) {
     if (item.kind === 'POLICY_CHANGE') {
       pushAudit(
@@ -1146,6 +1312,11 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       rules = item.span;
       // Tiers of different policies are not comparable
       lastTierMinMonths = null;
+      continue;
+    }
+
+    if (item.kind === 'REHIRE') {
+      handleRehire(item);
       continue;
     }
 
