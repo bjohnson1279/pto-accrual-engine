@@ -31,6 +31,7 @@ export type {
   PolicyChange,
   PtoLedgerResult,
   PtoPolicy,
+  Rehire,
   ResetBasis,
   StatusChange,
   TenureTier,
