@@ -49,6 +49,8 @@ export interface EmployeeProfile {
   statusChanges?: StatusChange[];
 }
 
+export type TerminationBalanceAction = 'RETAIN' | 'PAY_OUT' | 'FORFEIT';
+
 export interface PtoPolicy {
   policyId?: string;
   accrualFrequency: AccrualFrequency;
@@ -66,6 +68,11 @@ export interface PtoPolicy {
   prorateTenureChanges?: boolean;
   /** Whether days of unpaid leave push back later tenure tiers (default false: leave counts as tenure). */
   excludeUnpaidLeaveFromTenure?: boolean;
+  /**
+   * What happens to a positive vested balance on the termination date (default RETAIN: it stays on the ledger).
+   * Many jurisdictions restrict FORFEIT.
+   */
+  terminationBalanceAction?: TerminationBalanceAction;
   /** Optional ceiling on available balance; accrual clips cleanly at this cap. */
   maxBalanceCapHours?: number;
   /** Optional max hours rolled into the new policy year; excess expires explicitly. */
@@ -91,6 +98,9 @@ export type LeaveEventType =
   | 'CARRYOVER_RESET'
   | 'EXPIRATION'
   | 'VESTING';
+
+/** Ledger entry types: everything a caller can send, plus entries only the engine creates. */
+export type LedgerEntryType = LeaveEventType | 'PAYOUT';
 
 export interface AccrualEvent {
   /** Idempotency key, unique across all events: exact repeats are ignored, conflicting reuse throws. */
@@ -170,7 +180,7 @@ export interface EvaluatePtoLedgerInput {
 export interface LedgerEntry {
   entryId: string;
   date: IsoDate;
-  type: LeaveEventType;
+  type: LedgerEntryType;
   deltaHours: number;
   balanceAfterHours: number;
   ruleId: string;
@@ -197,7 +207,8 @@ export type AuditCode =
   | 'DUPLICATE_EVENT_IGNORED'
   | 'POLICY_CHANGED'
   | 'UNPAID_LEAVE_NO_ACCRUAL'
-  | 'UNPAID_LEAVE_USAGE_BLOCKED';
+  | 'UNPAID_LEAVE_USAGE_BLOCKED'
+  | 'TERMINATION_BALANCE_SETTLED';
 
 export interface AuditEntry {
   date: IsoDate;
