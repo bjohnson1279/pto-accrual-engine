@@ -673,6 +673,17 @@ function hasNewPolicyYear(
   );
 }
 
+/** A usage event that was not deducted, with the audit row that says why. */
+export interface RejectedUsage {
+  event: UsageEvent;
+  audit: AuditEntry;
+}
+
+export interface LedgerSimulation {
+  result: PtoLedgerResult;
+  rejectedUsage: RejectedUsage[];
+}
+
 /**
  * Pure, deterministic, zero-I/O PTO ledger evaluator.
  * Simulates scheduled accruals, waiting-period vesting, tenure-tier cliffs,
@@ -680,6 +691,11 @@ function hasNewPolicyYear(
  * and overdraft guardrails up to `asOfDate`.
  */
 export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResult {
+  return simulateLedger(input).result;
+}
+
+/** Evaluates a ledger and also reports which usage events were rejected. */
+export function simulateLedger(input: EvaluatePtoLedgerInput): LedgerSimulation {
   const {
     hireDate,
     asOfDate,
@@ -697,7 +713,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
   if (asOfDate < hireDate) {
     const zero = Hours.zero();
-    return {
+    const result: PtoLedgerResult = {
       ledgerId,
       employeeId: employee.employeeId,
       ...(input.leaveType !== undefined ? { leaveType: input.leaveType } : {}),
@@ -718,6 +734,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       entries: [],
       auditTrail: [],
     };
+    return { result, rejectedUsage: [] };
   }
 
   const startedEmployments = employments.filter(({ start }) => start <= asOfDate);
@@ -746,6 +763,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
   const auditTrail: AuditEntry[] = [];
   const entries: LedgerEntry[] = [];
+  const rejectedUsage: RejectedUsage[] = [];
 
   const pushAudit = (
     date: IsoDate,
@@ -798,6 +816,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
           terminationDate,
         },
       );
+      if (event.type === 'USAGE') {
+        rejectedUsage.push({ event, audit: auditTrail.at(-1)! });
+      }
       continue;
     }
     if (duplicateEvents.has(index)) {
@@ -1340,7 +1361,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     return tier;
   };
 
-  const handleUsage = (date: DateTime<true>, event: UsageEvent): void => {
+  /** Deducts usage. If it is rejected, adds an audit row that says why and returns false. */
+  const handleUsage = (date: DateTime<true>, event: UsageEvent): boolean => {
     if (event.hours < 0) {
       throw new RangeError(`USAGE event hours must be >= 0, received: ${event.hours}`);
     }
@@ -1358,7 +1380,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
           waitingPeriodDays: waitingPeriod.waitingPeriodDays,
         },
       );
-      return;
+      return false;
     }
 
     if (countUnpaidLeaveDays(unpaidLeaves, date, date) > 0) {
@@ -1369,7 +1391,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         `Blocked usage of ${requested.toFixed(4)}h on ${event.date}: employee is on unpaid leave`,
         { requestedHours: requested.toNumber() },
       );
-      return;
+      return false;
     }
 
     if (rules.policy.maxAnnualUsageHours !== undefined) {
@@ -1388,7 +1410,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
             maxAnnualUsageHours: cap.toNumber(),
           },
         );
-        return;
+        return false;
       }
     }
 
@@ -1411,7 +1433,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
           allowNegativeBalance: rules.policy.allowNegativeBalance,
         },
       );
-      return;
+      return false;
     }
 
     currentBalance = projected;
@@ -1441,6 +1463,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         },
       );
     }
+    return true;
   };
 
   const handleTermination = (date: IsoDate): void => {
@@ -1698,7 +1721,10 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         break;
       }
       case 'USAGE': {
-        handleUsage(item.date, ev as UsageEvent);
+        const usage = ev as UsageEvent;
+        if (!handleUsage(item.date, usage)) {
+          rejectedUsage.push({ event: usage, audit: auditTrail.at(-1)! });
+        }
         break;
       }
       case 'ADJUSTMENT': {
@@ -1733,7 +1759,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
   expireCarryover(asOfDate);
 
-  return {
+  const result: PtoLedgerResult = {
     ledgerId,
     employeeId: employee.employeeId,
     ...(input.leaveType !== undefined ? { leaveType: input.leaveType } : {}),
@@ -1762,4 +1788,5 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     entries,
     auditTrail,
   };
+  return { result, rejectedUsage };
 }

@@ -124,6 +124,33 @@ The result has `employeeId`, `asOfDate` and `ledgers`: one ledger per type, in t
 - Event ids must be unique across all types.
 - `rehires.openingBalanceHours` is rejected here, because it cannot apply to every type. Use an `ADJUSTMENT` event for each type on the rehire date.
 
+## Pending Requests
+
+Use `forecastPtoRequests`, or `POST /v1/pto/forecast`, to check whether pending time off will be covered. The input is the same as for a ledger, plus `requests`:
+
+```json
+"events": [{ "id": "trip", "type": "USAGE", "date": "2025-08-04", "hours": 40 }],
+"requests": [
+  {
+    "requestId": "req-17",
+    "days": [
+      { "date": "2025-07-03", "hours": 8 },
+      { "date": "2025-07-07", "hours": 8 }
+    ]
+  }
+],
+"asOfDate": "2025-06-15"
+```
+
+Each request comes back as `COVERED` or `NOT_COVERED`, with the projected balance on its last day and a list of `problems`.
+
+- The forecast includes accrual, resets, expirations and policy changes up to each date. `USAGE` events after `asOfDate` count as time already booked.
+- A request is covered only if every day fits and no time already booked would lose its hours. `affects` in each problem says whose hours fall short.
+- Requests are checked in the order given. Each covered request holds its hours, and one that is not covered holds none.
+- With `HOURS_WORKED`, future hours are unknown. Add `ACCRUAL` events for expected hours, or the forecast assumes none.
+- Nothing is approved or stored. Once a request is approved, send its days as `USAGE` events.
+- For several leave types, make one call per type.
+
 ## Accrual Frequencies
 
 `accrualFrequency` in the policy decides when hours are credited:
@@ -297,7 +324,7 @@ npm run build
 HOST=0.0.0.0 PORT=3000 npm start
 ```
 
-Exposes `GET /health`, `POST /v1/pto/evaluate`, `POST /v1/leave/evaluate`, and OpenAPI docs at `GET /docs` (disable with `ENABLE_DOCS=false`).
+Exposes `GET /health`, `POST /v1/pto/evaluate`, `POST /v1/pto/forecast`, `POST /v1/leave/evaluate`, and OpenAPI docs at `GET /docs` (disable with `ENABLE_DOCS=false`).
 
 ### 3. Docker Container
 

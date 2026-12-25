@@ -58,6 +58,41 @@ describe('pto-accrual-engine :: Fastify API adapter (buildApp)', () => {
     );
   });
 
+  it('forecasts pending requests at POST /v1/pto/forecast', async () => {
+    app = buildApp({ logger: false, enableDocs: true });
+    const forecast = (request: object) =>
+      app!.inject({
+        method: 'POST',
+        url: '/v1/pto/forecast',
+        payload: {
+          employee: { employeeId: 'emp-forecast', hireDate: '2025-01-01' },
+          policy: {
+            accrualFrequency: 'MONTHLY',
+            resetBasis: 'CALENDAR_YEAR',
+            waitingPeriodDays: 0,
+            tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+            allowNegativeBalance: false,
+            maxOverdraftHours: 0,
+          },
+          events: [],
+          requests: [request],
+          asOfDate: '2025-01-31',
+        },
+      });
+
+    const res = await forecast({ requestId: 'r1', days: [{ date: '2025-03-31', hours: 24 }] });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      currentBalanceHours: 10,
+      requests: [{ requestId: 'r1', status: 'COVERED', balanceAfterHours: 6 }],
+    });
+
+    expect((await forecast({ requestId: 'r1', days: [] })).statusCode).toBe(400);
+
+    const docs = await app.inject({ method: 'GET', url: '/docs/json' });
+    expect(docs.json().paths).toHaveProperty('/v1/pto/forecast');
+  });
+
   it('evaluates several leave types at POST /v1/leave/evaluate', async () => {
     app = buildApp({ logger: false, enableDocs: true });
     const policy = {
