@@ -22,6 +22,7 @@ export type {
   EmployeeProfile,
   EvaluatePtoLedgerInput,
   ExpirationEvent,
+  FteChange,
   LeaveEvent,
   LeaveEventType,
   LedgerEntry,

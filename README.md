@@ -98,6 +98,17 @@ flowchart LR
 - **Unknown policy fields are rejected.** Schema validation fails (HTTP 400) on an unrecognized field in `policy` or `policy.tenureTiers`.
 - **A `VESTING` event dated before the scheduled vesting date ends the waiting period early.**
 
+## FTE Changes
+
+`employee.fteRatio` applies from the hire date. Add later changes with `fteChanges`:
+
+```json
+"fteRatio": 1.0,
+"fteChanges": [{ "effectiveDate": "2025-07-16", "fteRatio": 0.5 }]
+```
+
+`effectiveDate` is the first day of the new ratio. When a change falls inside an accrual period, each part accrues by its share of days and the total is rounded once. The ledger still has one entry for the period, and the audit trail has one `FTE_CHANGE_PRORATION` row per part. Changes must be in ascending date order and after the hire date. `HOURS_WORKED` accrual ignores FTE.
+
 ## Deployment Targets
 
 This repository follows the **single zero-I/O core, multi-adapter** pattern and supports four usage/deployment targets:

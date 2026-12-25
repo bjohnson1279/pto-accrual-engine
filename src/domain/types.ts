@@ -19,12 +19,21 @@ export interface TenureTier {
   annualHours: number;
 }
 
+export interface FteChange {
+  /** First day the new ratio applies. */
+  effectiveDate: IsoDate;
+  /** Full-time equivalent ratio between 0.0 and 1.0. */
+  fteRatio: number;
+}
+
 export interface EmployeeProfile {
   employeeId: string;
   hireDate: IsoDate;
   terminationDate?: IsoDate;
-  /** Full-time equivalent ratio between 0.0 and 1.0 (default 1.0). */
+  /** Full-time equivalent ratio between 0.0 and 1.0 from the hire date (default 1.0). */
   fteRatio?: number;
+  /** Later FTE changes, in strictly ascending date order and all after hireDate. */
+  fteChanges?: FteChange[];
 }
 
 export interface PtoPolicy {
@@ -141,6 +150,7 @@ export interface LedgerEntry {
 export type AuditCode =
   | 'MID_PERIOD_PRORATION'
   | 'FTE_SCALING'
+  | 'FTE_CHANGE_PRORATION'
   | 'TENURE_TIER_CHANGE'
   | 'WAITING_PERIOD_PENDING'
   | 'WAITING_PERIOD_NO_ACCRUAL'
