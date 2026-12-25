@@ -9,7 +9,8 @@ import {
 } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { evaluatePtoLedger } from '../domain/engine.js';
-import { EvaluatePtoLedgerInputSchema } from '../schemas/policy.js';
+import { evaluateLeaveLedgers } from '../domain/leave-types.js';
+import { EvaluateLeaveLedgersInputSchema, EvaluatePtoLedgerInputSchema } from '../schemas/policy.js';
 
 export interface BuildAppOptions {
   logger?: boolean;
@@ -121,6 +122,23 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const result = evaluatePtoLedger(request.body);
         const { exact: _exact, ...serializable } = result;
         return serializable;
+      },
+    );
+
+    typedApp.post(
+      '/v1/leave/evaluate',
+      {
+        schema: {
+          summary: 'Evaluate a separate ledger for each leave type of one employee',
+          body: EvaluateLeaveLedgersInputSchema,
+        },
+      },
+      async (request) => {
+        const { ledgers, ...result } = evaluateLeaveLedgers(request.body);
+        return {
+          ...result,
+          ledgers: ledgers.map(({ exact: _exact, ...serializable }) => serializable),
+        };
       },
     );
   });

@@ -73,7 +73,7 @@ function computeLedgerId(input: EvaluatePtoLedgerInput): string {
  * Finds events that repeat an earlier event's id. An exact repeat is a safe
  * retry; the same id on different content is ambiguous, so it throws.
  */
-function findDuplicateEvents(events: readonly LeaveEvent[]): Set<number> {
+export function findDuplicateEvents(events: readonly LeaveEvent[]): Set<number> {
   const contentById = new Map<string, string>();
   const duplicates = new Set<number>();
   events.forEach((event, index) => {
@@ -700,6 +700,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     return {
       ledgerId,
       employeeId: employee.employeeId,
+      ...(input.leaveType !== undefined ? { leaveType: input.leaveType } : {}),
       policyId: rules.policyId,
       asOfDate: input.asOfDate,
       currentBalanceHours: 0,
@@ -1735,6 +1736,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   return {
     ledgerId,
     employeeId: employee.employeeId,
+    ...(input.leaveType !== undefined ? { leaveType: input.leaveType } : {}),
     policyId: rules.policyId,
     asOfDate: input.asOfDate,
     currentBalanceHours: currentBalance.toNumber(),

@@ -58,6 +58,54 @@ describe('pto-accrual-engine :: Fastify API adapter (buildApp)', () => {
     );
   });
 
+  it('evaluates several leave types at POST /v1/leave/evaluate', async () => {
+    app = buildApp({ logger: false, enableDocs: true });
+    const policy = {
+      accrualFrequency: 'MONTHLY',
+      resetBasis: 'CALENDAR_YEAR',
+      waitingPeriodDays: 0,
+      tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+      allowNegativeBalance: false,
+      maxOverdraftHours: 0,
+    };
+    const evaluate = (event: object) =>
+      app!.inject({
+        method: 'POST',
+        url: '/v1/leave/evaluate',
+        payload: {
+          employee: { employeeId: 'emp-multi', hireDate: '2025-01-01' },
+          leaveTypes: [
+            { leaveType: 'VACATION', policy },
+            { leaveType: 'SICK', policy },
+          ],
+          events: [event],
+          asOfDate: '2025-01-31',
+        },
+      });
+
+    const usage = { type: 'USAGE', date: '2025-01-31', hours: 4 };
+    const res = await evaluate({ ...usage, leaveType: 'SICK' });
+    expect(res.statusCode).toBe(200);
+    const { ledgers } = res.json();
+    expect(
+      ledgers.map((l: { leaveType: string; currentBalanceHours: number }) => [
+        l.leaveType,
+        l.currentBalanceHours,
+      ]),
+    ).toEqual([
+      ['VACATION', 10],
+      ['SICK', 6],
+    ]);
+    expect(ledgers[0]).not.toHaveProperty('exact');
+
+    const missingType = await evaluate(usage);
+    expect(missingType.statusCode).toBe(422);
+    expect(missingType.json().detail).toContain('leaveType');
+
+    const docs = await app.inject({ method: 'GET', url: '/docs/json' });
+    expect(docs.json().paths).toHaveProperty('/v1/leave/evaluate');
+  });
+
   it('returns RFC 7807 400 problem+json on Zod validation failure', async () => {
     app = buildApp({ logger: false, enableDocs: false });
     const res = await app.inject({
