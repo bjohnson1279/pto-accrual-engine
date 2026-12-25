@@ -26,6 +26,7 @@ export type {
   LeaveEvent,
   LeaveEventType,
   LedgerEntry,
+  PolicyChange,
   PtoLedgerResult,
   PtoPolicy,
   ResetBasis,

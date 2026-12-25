@@ -109,6 +109,20 @@ flowchart LR
 
 `effectiveDate` is the first day of the new ratio. When a change falls inside an accrual period, each part accrues by its share of days and the total is rounded once. The ledger still has one entry for the period, and the audit trail has one `FTE_CHANGE_PRORATION` row per part. Changes must be in ascending date order and after the hire date. `HOURS_WORKED` accrual ignores FTE.
 
+## Policy Changes
+
+`policy` applies from the hire date. Add later changes with the top-level `policyChanges`, each carrying the complete new policy:
+
+```json
+"policyChanges": [{ "effectiveDate": "2025-07-01", "policy": { "policyId": "us-standard-2025-b", "...": "..." } }]
+```
+
+- The old policy's last accrual period closes the day before `effectiveDate`. If the change falls mid-period, both sides are pro-rated and posted as separate entries.
+- Caps, carryover, overdraft, rounding and reset basis come from the policy in force on the day they are applied. A change dated January 1 therefore governs that day's calendar-year carryover.
+- A lower balance cap stops new accrual but never removes earned hours.
+- Waiting period settings come only from the policy at hire.
+- The result's `policyId` is the policy in force at `asOfDate`, or at termination if that is earlier.
+
 ## Deployment Targets
 
 This repository follows the **single zero-I/O core, multi-adapter** pattern and supports four usage/deployment targets:

@@ -60,6 +60,11 @@ export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
     { message: 'maxOverdraftHours must be non-negative' },
   );
 
+export const PolicyChangeSchema = z.strictObject({
+  effectiveDate: ISO_DATE_SCHEMA,
+  policy: PtoPolicySchema,
+});
+
 export const FteChangeSchema = z.strictObject({
   effectiveDate: ISO_DATE_SCHEMA,
   fteRatio: z.number().min(0).max(1),
@@ -120,6 +125,7 @@ export const LeaveEventSchema: z.ZodType<LeaveEvent> = z.discriminatedUnion('typ
 export const EvaluatePtoLedgerInputSchema: z.ZodType<EvaluatePtoLedgerInput> = z.object({
   employee: EmployeeProfileSchema,
   policy: PtoPolicySchema,
+  policyChanges: z.array(PolicyChangeSchema).optional(),
   events: z.array(LeaveEventSchema),
   asOfDate: ISO_DATE_SCHEMA,
 });

@@ -5,6 +5,7 @@ export {
   FteChangeSchema,
   LeapYearAnniversaryRuleSchema,
   LeaveEventSchema,
+  PolicyChangeSchema,
   PtoPolicySchema,
   ResetBasisSchema,
   RoundingModeSchema,

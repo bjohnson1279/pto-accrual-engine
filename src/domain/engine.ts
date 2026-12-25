@@ -38,6 +38,9 @@ const EVENT_PRIORITY: Record<LeaveEventType, number> = {
   EXPIRATION: 6,
 };
 
+// A new policy governs everything else on its effective date
+const POLICY_CHANGE_PRIORITY = 0;
+
 function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== 'object') {
     return value;
@@ -127,6 +130,27 @@ function assertFteRatio(fteRatio: number, fieldName: string): void {
   }
 }
 
+/** Parses a dated change, which must fall after the hire date and after the change before it. */
+function parseChangeDate(
+  listName: string,
+  effectiveDate: IsoDate,
+  hireDate: DateTime<true>,
+  previousDate: DateTime<true>,
+): DateTime<true> {
+  const date = parseIsoDate(effectiveDate, `${listName}.effectiveDate`);
+  if (date <= hireDate) {
+    throw new RangeError(
+      `${listName}.effectiveDate (${effectiveDate}) must be after hireDate (${formatIsoDate(hireDate)})`,
+    );
+  }
+  if (date <= previousDate) {
+    throw new RangeError(
+      `${listName} must be in strictly ascending date order, received ${effectiveDate} after ${formatIsoDate(previousDate)}`,
+    );
+  }
+  return date;
+}
+
 /** Builds the FTE ratio in force from each date, merging changes that keep the same ratio. */
 function buildFteTimeline(employee: EmployeeProfile, hireDate: DateTime<true>): FteSpan[] {
   const initialRatio = employee.fteRatio ?? 1.0;
@@ -135,18 +159,8 @@ function buildFteTimeline(employee: EmployeeProfile, hireDate: DateTime<true>): 
   const timeline: FteSpan[] = [{ start: hireDate, fteRatio: initialRatio }];
   let previousDate = hireDate;
   for (const change of employee.fteChanges ?? []) {
-    const start = parseIsoDate(change.effectiveDate, 'fteChanges.effectiveDate');
+    const start = parseChangeDate('fteChanges', change.effectiveDate, hireDate, previousDate);
     assertFteRatio(change.fteRatio, 'fteChanges.fteRatio');
-    if (start <= hireDate) {
-      throw new RangeError(
-        `fteChanges.effectiveDate (${change.effectiveDate}) must be after hireDate (${employee.hireDate})`,
-      );
-    }
-    if (start <= previousDate) {
-      throw new RangeError(
-        `fteChanges must be in strictly ascending date order, received ${change.effectiveDate} after ${formatIsoDate(previousDate)}`,
-      );
-    }
     previousDate = start;
     if (change.fteRatio !== timeline.at(-1)!.fteRatio) {
       timeline.push({ start, fteRatio: change.fteRatio });
@@ -210,6 +224,15 @@ interface ScheduledVestingItem {
   order: number;
 }
 
+interface PolicyChangeItem {
+  kind: 'POLICY_CHANGE';
+  date: DateTime<true>;
+  isoDate: IsoDate;
+  priority: number;
+  order: number;
+  span: PolicySpan;
+}
+
 interface UserEventItem {
   kind: 'USER_EVENT';
   date: DateTime<true>;
@@ -223,33 +246,22 @@ type TimelineItem =
   | ScheduledAccrualItem
   | ScheduledResetItem
   | ScheduledVestingItem
+  | PolicyChangeItem
   | UserEventItem;
 
-function validatePolicyAndEmployee(input: EvaluatePtoLedgerInput): {
-  hireDate: DateTime<true>;
-  asOfDate: DateTime<true>;
-  terminationDate?: DateTime<true>;
-  fteTimeline: FteSpan[];
+/** A policy with defaults resolved, in force from `start` until the next span starts. */
+interface PolicySpan {
+  start: DateTime<true>;
+  /** Last day in force; undefined for the final span. */
+  end?: DateTime<true>;
+  policy: PtoPolicy;
   sortedTiers: TenureTier[];
   roundingMode: RoundingMode;
   leapYearRule: LeapYearAnniversaryRule;
   policyId: string;
-} {
-  const { employee, policy } = input;
-  const hireDate = parseIsoDate(employee.hireDate, 'employee.hireDate');
-  const asOfDate = parseIsoDate(input.asOfDate, 'asOfDate');
-  const terminationDate = employee.terminationDate
-    ? parseIsoDate(employee.terminationDate, 'employee.terminationDate')
-    : undefined;
+}
 
-  if (terminationDate && terminationDate < hireDate) {
-    throw new RangeError(
-      `terminationDate (${employee.terminationDate}) cannot precede hireDate (${employee.hireDate})`,
-    );
-  }
-
-  const fteTimeline = buildFteTimeline(employee, hireDate);
-
+function resolvePolicy(policy: PtoPolicy, start: DateTime<true>): PolicySpan {
   if (!Number.isInteger(policy.waitingPeriodDays) || policy.waitingPeriodDays < 0) {
     throw new RangeError(
       `waitingPeriodDays must be a non-negative integer, received: ${policy.waitingPeriodDays}`,
@@ -288,14 +300,62 @@ function validatePolicyAndEmployee(input: EvaluatePtoLedgerInput): {
   }
 
   return {
-    hireDate,
-    asOfDate,
-    terminationDate,
-    fteTimeline,
+    start,
+    policy,
     sortedTiers,
     roundingMode: policy.roundingMode ?? 'HALF_UP',
     leapYearRule: policy.leapYearAnniversaryRule ?? 'FEB_28',
     policyId: policy.policyId ?? 'default-pto-policy',
+  };
+}
+
+/** Builds the policy in force from each date, merging changes that keep an identical policy. */
+function buildPolicyTimeline(input: EvaluatePtoLedgerInput, hireDate: DateTime<true>): PolicySpan[] {
+  const timeline: PolicySpan[] = [resolvePolicy(input.policy, hireDate)];
+  let previousDate = hireDate;
+  for (const change of input.policyChanges ?? []) {
+    const start = parseChangeDate('policyChanges', change.effectiveDate, hireDate, previousDate);
+    previousDate = start;
+    const next = resolvePolicy(change.policy, start);
+    const current = timeline.at(-1)!;
+    const isUnchanged =
+      JSON.stringify(canonicalize(next.policy)) === JSON.stringify(canonicalize(current.policy));
+    if (!isUnchanged) {
+      current.end = start.minus({ days: 1 }) as DateTime<true>;
+      timeline.push(next);
+    }
+  }
+  return timeline;
+}
+
+function validateInput(input: EvaluatePtoLedgerInput): {
+  hireDate: DateTime<true>;
+  asOfDate: DateTime<true>;
+  terminationDate?: DateTime<true>;
+  fteTimeline: FteSpan[];
+  policyTimeline: PolicySpan[];
+} {
+  const { employee } = input;
+  const hireDate = parseIsoDate(employee.hireDate, 'employee.hireDate');
+  const asOfDate = parseIsoDate(input.asOfDate, 'asOfDate');
+  const terminationDate = employee.terminationDate
+    ? parseIsoDate(employee.terminationDate, 'employee.terminationDate')
+    : undefined;
+
+  if (terminationDate && terminationDate < hireDate) {
+    throw new RangeError(
+      `terminationDate (${employee.terminationDate}) cannot precede hireDate (${employee.hireDate})`,
+    );
+  }
+
+  const fteTimeline = buildFteTimeline(employee, hireDate);
+
+  return {
+    hireDate,
+    asOfDate,
+    terminationDate,
+    fteTimeline,
+    policyTimeline: buildPolicyTimeline(input, hireDate),
   };
 }
 
@@ -343,14 +403,15 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     asOfDate,
     terminationDate,
     fteTimeline,
-    sortedTiers,
-    roundingMode,
-    leapYearRule,
-    policyId,
-  } = validatePolicyAndEmployee(input);
+    policyTimeline,
+  } = validateInput(input);
 
   const ledgerId = computeLedgerId(input);
-  const { employee, policy, events } = input;
+  const { employee, events } = input;
+  // Waiting period settings always come from the policy at hire
+  const hirePolicy = input.policy;
+  // Policy in force at the current point of the simulation
+  let rules = policyTimeline[0]!;
   const duplicateEvents = findDuplicateEvents(events);
 
   if (asOfDate < hireDate) {
@@ -358,7 +419,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     return {
       ledgerId,
       employeeId: employee.employeeId,
-      policyId,
+      policyId: rules.policyId,
       asOfDate: input.asOfDate,
       currentBalanceHours: 0,
       pendingVestingHours: 0,
@@ -381,11 +442,11 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     terminationDate && terminationDate < asOfDate ? terminationDate : asOfDate;
 
   const vestingDate =
-    policy.waitingPeriodDays > 0
-      ? (hireDate.plus({ days: policy.waitingPeriodDays }) as DateTime<true>)
+    hirePolicy.waitingPeriodDays > 0
+      ? (hireDate.plus({ days: hirePolicy.waitingPeriodDays }) as DateTime<true>)
       : hireDate;
 
-  const waitingPeriodMode = policy.waitingPeriodMode ?? 'PENDING_ACCRUAL';
+  const waitingPeriodMode = hirePolicy.waitingPeriodMode ?? 'PENDING_ACCRUAL';
 
   const timeline: TimelineItem[] = [];
   let orderCounter = 0;
@@ -474,24 +535,41 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     });
   }
 
-  // 2. Generate scheduled carryover reset events
-  const scheduledResets = buildResetDates(policy, hireDate, effectiveEnd, leapYearRule);
-  for (const reset of scheduledResets) {
-    const iso = formatIsoDate(reset.date);
-    if (!explicitResetDates.has(iso)) {
+  // 2. Generate policy changes, and carryover resets on the basis in force at the time
+  for (const span of policyTimeline) {
+    if (span.start > effectiveEnd) {
+      break;
+    }
+    if (span !== policyTimeline[0]) {
       timeline.push({
-        kind: 'SCHEDULED_RESET',
-        date: reset.date,
-        isoDate: iso,
-        priority: EVENT_PRIORITY.CARRYOVER_RESET,
+        kind: 'POLICY_CHANGE',
+        date: span.start,
+        isoDate: formatIsoDate(span.start),
+        priority: POLICY_CHANGE_PRIORITY,
         order: orderCounter++,
-        adjustedForLeapYear: reset.adjustedForLeapYear,
+        span,
       });
+    }
+
+    const resets = buildResetDates(span.policy, hireDate, effectiveEnd, span.leapYearRule);
+    for (const reset of resets) {
+      const iso = formatIsoDate(reset.date);
+      const isInForce = reset.date >= span.start && (!span.end || reset.date <= span.end);
+      if (isInForce && !explicitResetDates.has(iso)) {
+        timeline.push({
+          kind: 'SCHEDULED_RESET',
+          date: reset.date,
+          isoDate: iso,
+          priority: EVENT_PRIORITY.CARRYOVER_RESET,
+          order: orderCounter++,
+          adjustedForLeapYear: reset.adjustedForLeapYear,
+        });
+      }
     }
   }
 
   // 3. Generate scheduled vesting event if waitingPeriodDays > 0
-  if (policy.waitingPeriodDays > 0 && vestingDate <= effectiveEnd) {
+  if (hirePolicy.waitingPeriodDays > 0 && vestingDate <= effectiveEnd) {
     const vestIso = formatIsoDate(vestingDate);
     if (!explicitVestingDates.has(vestIso)) {
       timeline.push({
@@ -505,31 +583,32 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   }
 
   // 4. Generate scheduled periodic accrual events
-  if (policy.accrualFrequency !== 'HOURS_WORKED') {
+  for (const span of policyTimeline) {
+    if (span.policy.accrualFrequency === 'HOURS_WORKED' || span.start > effectiveEnd) {
+      continue;
+    }
     const periods = generateAccrualPeriods(
-      policy.accrualFrequency,
-      hireDate,
-      effectiveEnd,
-      policy.biweeklyAnchorDate,
+      span.policy.accrualFrequency,
+      span.start,
+      span.end && span.end < effectiveEnd ? span.end : effectiveEnd,
+      span.policy.biweeklyAnchorDate ?? `${employee.hireDate.slice(0, 4)}-01-01`,
     );
 
     for (const period of periods) {
-      let postDate: DateTime<true>;
-      let activeEnd: DateTime<true>;
-
-      if (period.end <= effectiveEnd) {
-        postDate = period.end;
-        activeEnd = period.end;
-      } else if (terminationDate && terminationDate >= period.start && terminationDate < period.end) {
-        // Mid-period termination: pro-rate final period up to terminationDate
-        postDate = terminationDate;
+      // A termination or policy change closes the period early, pro-rated to that day
+      let activeEnd = period.end;
+      if (terminationDate && terminationDate < activeEnd) {
         activeEnd = terminationDate;
-      } else {
+      }
+      if (span.end && span.end < activeEnd) {
+        activeEnd = span.end;
+      }
+      if (activeEnd > effectiveEnd) {
         // Incomplete period as of asOfDate
         continue;
       }
 
-      const activeStart = period.start < hireDate ? hireDate : period.start;
+      const activeStart = period.start < span.start ? span.start : period.start;
       if (activeEnd < activeStart) {
         continue;
       }
@@ -539,8 +618,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
       timeline.push({
         kind: 'SCHEDULED_ACCRUAL',
-        date: postDate,
-        isoDate: formatIsoDate(postDate),
+        date: activeEnd,
+        isoDate: formatIsoDate(activeEnd),
         priority: EVENT_PRIORITY.ACCRUAL,
         order: orderCounter++,
         periodStart: period.start,
@@ -572,7 +651,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   let ytdExpired = Hours.zero();
   let lastTierMinMonths: number | null = null;
   // Set by the scheduled vesting date or an earlier explicit VESTING event, whichever comes first
-  let vested = policy.waitingPeriodDays === 0;
+  let vested = hirePolicy.waitingPeriodDays === 0;
 
   const applyCappedCredit = (
     date: IsoDate,
@@ -582,15 +661,15 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     countInYtdAccrued: boolean,
     note?: string,
   ): void => {
-    if (policy.maxBalanceCapHours !== undefined) {
-      const cap = Hours.from(policy.maxBalanceCapHours, roundingMode);
-      const projected = currentBalance.add(intended, roundingMode);
+    if (rules.policy.maxBalanceCapHours !== undefined) {
+      const cap = Hours.from(rules.policy.maxBalanceCapHours, rules.roundingMode);
+      const projected = currentBalance.add(intended, rules.roundingMode);
       if (projected.gt(cap)) {
-        const allowed = Hours.max(Hours.zero(), cap.sub(currentBalance, roundingMode));
-        const clipped = intended.sub(allowed, roundingMode);
-        currentBalance = currentBalance.add(allowed, roundingMode);
+        const allowed = Hours.max(Hours.zero(), cap.sub(currentBalance, rules.roundingMode));
+        const clipped = intended.sub(allowed, rules.roundingMode);
+        currentBalance = currentBalance.add(allowed, rules.roundingMode);
         if (countInYtdAccrued) {
-          ytdAccrued = ytdAccrued.add(allowed, roundingMode);
+          ytdAccrued = ytdAccrued.add(allowed, rules.roundingMode);
         }
         pushEntry(date, entryType, allowed, currentBalance, 'MAX_BALANCE_CAP_APPLIED', note);
         pushAudit(
@@ -609,9 +688,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       }
     }
 
-    currentBalance = currentBalance.add(intended, roundingMode);
+    currentBalance = currentBalance.add(intended, rules.roundingMode);
     if (countInYtdAccrued) {
-      ytdAccrued = ytdAccrued.add(intended, roundingMode);
+      ytdAccrued = ytdAccrued.add(intended, rules.roundingMode);
     }
     pushEntry(date, entryType, intended, currentBalance, baseRuleId, note);
   };
@@ -626,24 +705,24 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       pushAudit(
         date,
         'LEAP_YEAR_ANNIVERSARY_ADJUSTED',
-        `LEAP_YEAR_${leapYearRule}`,
-        `Adjusted Feb 29 hire anniversary to ${date} in non-leap year using rule ${leapYearRule}`,
+        `LEAP_YEAR_${rules.leapYearRule}`,
+        `Adjusted Feb 29 hire anniversary to ${date} in non-leap year using rule ${rules.leapYearRule}`,
         {
           hireDate: employee.hireDate,
           adjustedDate: date,
-          rule: leapYearRule,
+          rule: rules.leapYearRule,
         },
       );
     }
 
     const balanceBeforeReset = currentBalance;
 
-    if (policy.carryoverCapHours !== undefined) {
-      const cap = Hours.from(policy.carryoverCapHours, roundingMode);
+    if (rules.policy.carryoverCapHours !== undefined) {
+      const cap = Hours.from(rules.policy.carryoverCapHours, rules.roundingMode);
       if (currentBalance.gt(cap)) {
-        const excess = currentBalance.sub(cap, roundingMode);
+        const excess = currentBalance.sub(cap, rules.roundingMode);
         currentBalance = cap;
-        ytdExpired = ytdExpired.add(excess, roundingMode);
+        ytdExpired = ytdExpired.add(excess, rules.roundingMode);
 
         pushEntry(
           date,
@@ -668,7 +747,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     }
 
     const resetRuleId =
-      policy.resetBasis === 'CALENDAR_YEAR'
+      rules.policy.resetBasis === 'CALENDAR_YEAR'
         ? 'RESET_CALENDAR_YEAR'
         : 'RESET_HIRE_ANNIVERSARY';
     pushEntry(date, 'CARRYOVER_RESET', Hours.zero(), currentBalance, resetRuleId, note);
@@ -676,9 +755,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       date,
       'CARRYOVER_RESET',
       resetRuleId,
-      `Carryover reset (${policy.resetBasis}) completed with ${currentBalance.toFixed(4)}h carried forward`,
+      `Carryover reset (${rules.policy.resetBasis}) completed with ${currentBalance.toFixed(4)}h carried forward`,
       {
-        resetBasis: policy.resetBasis,
+        resetBasis: rules.policy.resetBasis,
         carriedOverHours: currentBalance.toNumber(),
       },
     );
@@ -713,9 +792,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       date,
       'VESTING_UNLOCKED',
       'PROBATION_VESTING_UNLOCK',
-      `Waiting period (${policy.waitingPeriodDays}d) ${wasVestedEarly ? 'ended early' : 'elapsed'} on ${date}; unlocked ${pendingBefore.toFixed(4)}h`,
+      `Waiting period (${hirePolicy.waitingPeriodDays}d) ${wasVestedEarly ? 'ended early' : 'elapsed'} on ${date}; unlocked ${pendingBefore.toFixed(4)}h`,
       {
-        waitingPeriodDays: policy.waitingPeriodDays,
+        waitingPeriodDays: hirePolicy.waitingPeriodDays,
         unlockedHours: pendingBefore.toNumber(),
       },
     );
@@ -743,8 +822,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       }
 
       // PENDING_ACCRUAL
-      pendingVesting = pendingVesting.add(accrualHours, roundingMode);
-      ytdAccrued = ytdAccrued.add(accrualHours, roundingMode);
+      pendingVesting = pendingVesting.add(accrualHours, rules.roundingMode);
+      ytdAccrued = ytdAccrued.add(accrualHours, rules.roundingMode);
       pushEntry(
         date,
         'ACCRUAL',
@@ -771,10 +850,10 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   };
 
   const evaluateTierForDate = (dateDt: DateTime<true>, dateIso: IsoDate): TenureTier => {
-    const months = completedTenureMonths(hireDate, dateDt, leapYearRule);
-    const tier = selectTenureTier(sortedTiers, months);
+    const months = completedTenureMonths(hireDate, dateDt, rules.leapYearRule);
+    const tier = selectTenureTier(rules.sortedTiers, months);
     if (lastTierMinMonths !== null && tier.minMonths !== lastTierMinMonths) {
-      const prevTier = sortedTiers.find((t) => t.minMonths === lastTierMinMonths);
+      const prevTier = rules.sortedTiers.find((t) => t.minMonths === lastTierMinMonths);
       pushAudit(
         dateIso,
         'TENURE_TIER_CHANGE',
@@ -797,26 +876,26 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     if (event.hours < 0) {
       throw new RangeError(`USAGE event hours must be >= 0, received: ${event.hours}`);
     }
-    const requested = Hours.from(event.hours, roundingMode);
+    const requested = Hours.from(event.hours, rules.roundingMode);
 
     if (!vested) {
       pushAudit(
         event.date,
         'WAITING_PERIOD_USAGE_BLOCKED',
         'WAITING_PERIOD_GUARD',
-        `Blocked usage of ${requested.toFixed(4)}h on ${event.date}: employee is in ${policy.waitingPeriodDays}-day waiting period until ${formatIsoDate(vestingDate)}`,
+        `Blocked usage of ${requested.toFixed(4)}h on ${event.date}: employee is in ${hirePolicy.waitingPeriodDays}-day waiting period until ${formatIsoDate(vestingDate)}`,
         {
           requestedHours: requested.toNumber(),
           vestingDate: formatIsoDate(vestingDate),
-          waitingPeriodDays: policy.waitingPeriodDays,
+          waitingPeriodDays: hirePolicy.waitingPeriodDays,
         },
       );
       return;
     }
 
-    const projected = currentBalance.sub(requested, roundingMode);
-    const floor = policy.allowNegativeBalance
-      ? Hours.from(policy.maxOverdraftHours, roundingMode).neg()
+    const projected = currentBalance.sub(requested, rules.roundingMode);
+    const floor = rules.policy.allowNegativeBalance
+      ? Hours.from(rules.policy.maxOverdraftHours, rules.roundingMode).neg()
       : Hours.zero();
 
     if (projected.lt(floor)) {
@@ -830,14 +909,14 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
           currentBalanceHours: currentBalance.toNumber(),
           projectedBalanceHours: projected.toNumber(),
           allowedFloorHours: floor.toNumber(),
-          allowNegativeBalance: policy.allowNegativeBalance,
+          allowNegativeBalance: rules.policy.allowNegativeBalance,
         },
       );
       return;
     }
 
     currentBalance = projected;
-    ytdUsed = ytdUsed.add(requested, roundingMode);
+    ytdUsed = ytdUsed.add(requested, rules.roundingMode);
     const isOverdraft = currentBalance.isNegative();
 
     pushEntry(
@@ -866,6 +945,20 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
   // 5. Execute timeline chronologically
   for (const item of timeline) {
+    if (item.kind === 'POLICY_CHANGE') {
+      pushAudit(
+        item.isoDate,
+        'POLICY_CHANGED',
+        'POLICY_CHANGE',
+        `Policy changed from ${rules.policyId} to ${item.span.policyId} effective ${item.isoDate}`,
+        { previousPolicyId: rules.policyId, newPolicyId: item.span.policyId },
+      );
+      rules = item.span;
+      // Tiers of different policies are not comparable
+      lastTierMinMonths = null;
+      continue;
+    }
+
     if (item.kind === 'SCHEDULED_RESET') {
       handleReset(item.isoDate, item.adjustedForLeapYear);
       continue;
@@ -894,7 +987,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         )
         .div(item.totalPeriodDays);
 
-      const accrualHours = Hours.from(rawPeriodHours, roundingMode);
+      const accrualHours = Hours.from(rawPeriodHours, rules.roundingMode);
 
       const fteRatio = item.fteSegments[0]!.fteRatio;
       if (item.fteSegments.length > 1) {
@@ -945,7 +1038,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         );
       }
 
-      const ruleId = `ACCRUAL_${policy.accrualFrequency}_T${tier.minMonths}M`;
+      const ruleId = `ACCRUAL_${rules.policy.accrualFrequency}_T${tier.minMonths}M`;
       handleAccrualAmount(item.isoDate, accrualHours, ruleId);
       continue;
     }
@@ -967,14 +1060,14 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         let ruleId = 'ACCRUAL_MANUAL';
 
         if (accrualEv.hours !== undefined) {
-          accrualHours = Hours.from(accrualEv.hours, roundingMode);
+          accrualHours = Hours.from(accrualEv.hours, rules.roundingMode);
         } else if (accrualEv.hoursWorked !== undefined) {
           const tier = evaluateTierForDate(item.date, item.isoDate);
-          const standardAnnualHours = policy.standardAnnualHours ?? 2080;
+          const standardAnnualHours = rules.policy.standardAnnualHours ?? 2080;
           const raw = new Decimal(accrualEv.hoursWorked)
             .times(tier.annualHours)
             .div(standardAnnualHours);
-          accrualHours = Hours.from(raw, roundingMode);
+          accrualHours = Hours.from(raw, rules.roundingMode);
           ruleId = `ACCRUAL_HOURS_WORKED_T${tier.minMonths}M`;
         } else {
           accrualHours = Hours.zero();
@@ -989,17 +1082,17 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       }
       case 'ADJUSTMENT': {
         const adj = ev as AdjustmentEvent;
-        const delta = Hours.from(adj.hours, roundingMode);
-        currentBalance = currentBalance.add(delta, roundingMode);
+        const delta = Hours.from(adj.hours, rules.roundingMode);
+        currentBalance = currentBalance.add(delta, rules.roundingMode);
         pushEntry(ev.date, 'ADJUSTMENT', delta, currentBalance, 'MANUAL_ADJUSTMENT', adj.reason);
         break;
       }
       case 'EXPIRATION': {
         const expEv = ev as ExpirationEvent;
-        const requestedExp = Hours.from(Math.abs(expEv.hours), roundingMode);
+        const requestedExp = Hours.from(Math.abs(expEv.hours), rules.roundingMode);
         const actualExp = Hours.min(Hours.max(Hours.zero(), currentBalance), requestedExp);
-        currentBalance = currentBalance.sub(actualExp, roundingMode);
-        ytdExpired = ytdExpired.add(actualExp, roundingMode);
+        currentBalance = currentBalance.sub(actualExp, rules.roundingMode);
+        ytdExpired = ytdExpired.add(actualExp, rules.roundingMode);
         pushEntry(
           ev.date,
           'EXPIRATION',
@@ -1016,7 +1109,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   return {
     ledgerId,
     employeeId: employee.employeeId,
-    policyId,
+    policyId: rules.policyId,
     asOfDate: input.asOfDate,
     currentBalanceHours: currentBalance.toNumber(),
     pendingVestingHours: pendingVesting.toNumber(),
