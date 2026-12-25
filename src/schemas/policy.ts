@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import type { EmployeeProfile, EvaluatePtoLedgerInput, LeaveEvent, PtoPolicy } from '../domain/types.js';
+import type {
+  EmployeeProfile,
+  EvaluateLeaveLedgersInput,
+  EvaluatePtoLedgerInput,
+  LeaveEvent,
+  LeaveTypeEvent,
+  PtoPolicy,
+} from '../domain/types.js';
 
 const ISO_DATE_SCHEMA = z
   .string()
@@ -150,9 +157,28 @@ export const LeaveEventSchema: z.ZodType<LeaveEvent> = z.discriminatedUnion('typ
 
 export const EvaluatePtoLedgerInputSchema: z.ZodType<EvaluatePtoLedgerInput> = z.object({
   employee: EmployeeProfileSchema,
+  leaveType: z.string().min(1).optional(),
   policy: PtoPolicySchema,
   policyChanges: z.array(PolicyChangeSchema).optional(),
   events: z.array(LeaveEventSchema),
+  asOfDate: ISO_DATE_SCHEMA,
+});
+
+export const LeaveTypePlanSchema = z.strictObject({
+  leaveType: z.string().min(1),
+  policy: PtoPolicySchema,
+  policyChanges: z.array(PolicyChangeSchema).optional(),
+});
+
+export const LeaveTypeEventSchema: z.ZodType<LeaveTypeEvent> = z.intersection(
+  LeaveEventSchema,
+  z.object({ leaveType: z.string().min(1).optional() }),
+);
+
+export const EvaluateLeaveLedgersInputSchema: z.ZodType<EvaluateLeaveLedgersInput> = z.object({
+  employee: EmployeeProfileSchema,
+  leaveTypes: z.array(LeaveTypePlanSchema).min(1, 'At least one leave type is required'),
+  events: z.array(LeaveTypeEventSchema),
   asOfDate: ISO_DATE_SCHEMA,
 });
 
@@ -162,4 +188,8 @@ export function parsePtoPolicy(raw: unknown): PtoPolicy {
 
 export function parseEvaluatePtoLedgerInput(raw: unknown): EvaluatePtoLedgerInput {
   return EvaluatePtoLedgerInputSchema.parse(raw);
+}
+
+export function parseEvaluateLeaveLedgersInput(raw: unknown): EvaluateLeaveLedgersInput {
+  return EvaluateLeaveLedgersInputSchema.parse(raw);
 }

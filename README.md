@@ -98,6 +98,32 @@ flowchart LR
 - **Unknown policy fields are rejected.** Schema validation fails (HTTP 400) on an unrecognized field in `policy` or `policy.tenureTiers`.
 - **A `VESTING` event dated before the scheduled vesting date ends the waiting period early.**
 
+## Multiple Leave Types
+
+Use `evaluateLeaveLedgers`, or `POST /v1/leave/evaluate`, to get separate balances for vacation, sick leave and any other type in one call. Each type has its own policy, and you choose the names:
+
+```json
+{
+  "employee": { "employeeId": "emp-042", "hireDate": "2025-01-01" },
+  "leaveTypes": [
+    { "leaveType": "VACATION", "policy": { "...": "..." } },
+    { "leaveType": "SICK", "policy": { "...": "..." }, "policyChanges": [] }
+  ],
+  "events": [
+    { "type": "ACCRUAL", "date": "2025-01-31", "hoursWorked": 160 },
+    { "type": "USAGE", "date": "2025-02-03", "hours": 8, "leaveType": "SICK" }
+  ],
+  "asOfDate": "2025-02-28"
+}
+```
+
+The result has `employeeId`, `asOfDate` and `ledgers`: one ledger per type, in the order given, each with its `leaveType`.
+
+- Every event needs a `leaveType`, with one exception. An `ACCRUAL` event with `hoursWorked` and no `leaveType` counts for every type whose policy uses `HOURS_WORKED` on that date, so hours are sent once.
+- Types do not affect each other. For example, usage over the sick leave balance is not taken from vacation.
+- Event ids must be unique across all types.
+- `rehires.openingBalanceHours` is rejected here, because it cannot apply to every type. Use an `ADJUSTMENT` event for each type on the rehire date.
+
 ## Accrual Frequencies
 
 `accrualFrequency` in the policy decides when hours are credited:
@@ -271,7 +297,7 @@ npm run build
 HOST=0.0.0.0 PORT=3000 npm start
 ```
 
-Exposes `GET /health`, `POST /v1/pto/evaluate`, and OpenAPI docs at `GET /docs` (disable with `ENABLE_DOCS=false`).
+Exposes `GET /health`, `POST /v1/pto/evaluate`, `POST /v1/leave/evaluate`, and OpenAPI docs at `GET /docs` (disable with `ENABLE_DOCS=false`).
 
 ### 3. Docker Container
 

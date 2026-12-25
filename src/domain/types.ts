@@ -200,6 +200,8 @@ export interface PolicyChange {
 
 export interface EvaluatePtoLedgerInput {
   employee: EmployeeProfile;
+  /** Optional label, such as SICK. Returned in the result and included in its ids. */
+  leaveType?: string;
   /** Policy in force from the hire date. */
   policy: PtoPolicy;
   /** Later policy changes, in strictly ascending date order and all after hireDate. */
@@ -262,6 +264,7 @@ export interface ExpiringCarryover {
 export interface PtoLedgerResult {
   ledgerId: string;
   employeeId: string;
+  leaveType?: string;
   policyId: string;
   asOfDate: IsoDate;
   currentBalanceHours: number;
@@ -281,4 +284,33 @@ export interface PtoLedgerResult {
   };
   entries: LedgerEntry[];
   auditTrail: AuditEntry[];
+}
+
+export interface LeaveTypePlan {
+  /** Name chosen by the caller, unique in the request, such as VACATION or SICK. */
+  leaveType: string;
+  /** Policy in force from the hire date. */
+  policy: PtoPolicy;
+  /** Later policy changes, in strictly ascending date order and all after hireDate. */
+  policyChanges?: PolicyChange[];
+}
+
+/**
+ * An event for one leave type. Only an ACCRUAL event with hoursWorked may omit leaveType:
+ * it then counts for every leave type that accrues on HOURS_WORKED on that date.
+ */
+export type LeaveTypeEvent = LeaveEvent & { leaveType?: string };
+
+export interface EvaluateLeaveLedgersInput {
+  employee: EmployeeProfile;
+  leaveTypes: LeaveTypePlan[];
+  events: readonly LeaveTypeEvent[];
+  asOfDate: IsoDate;
+}
+
+export interface LeaveLedgersResult {
+  employeeId: string;
+  asOfDate: IsoDate;
+  /** One ledger per leave type, in the order requested. */
+  ledgers: Array<PtoLedgerResult & { leaveType: string }>;
 }

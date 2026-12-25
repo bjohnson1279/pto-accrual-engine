@@ -1,4 +1,5 @@
 export { evaluatePtoLedger } from './engine.js';
+export { evaluateLeaveLedgers } from './leave-types.js';
 export { Hours, INTERNAL_PRECISION_DP, toDecimalRounding, type RoundingMode } from './hours.js';
 export {
   completedTenureMonths,
@@ -21,11 +22,15 @@ export type {
   CarryoverResetEvent,
   EmployeeProfile,
   EmploymentStatus,
+  EvaluateLeaveLedgersInput,
   EvaluatePtoLedgerInput,
   ExpirationEvent,
   FteChange,
   LeaveEvent,
   LeaveEventType,
+  LeaveLedgersResult,
+  LeaveTypeEvent,
+  LeaveTypePlan,
   LedgerEntry,
   LedgerEntryType,
   PolicyChange,
