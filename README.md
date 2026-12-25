@@ -92,6 +92,12 @@ flowchart LR
 }
 ```
 
+## Input Rules
+
+- **Event ids are idempotency keys.** An exact repeat of an event with the same `id` is ignored and audited as `DUPLICATE_EVENT_IGNORED`. Reusing an `id` for different content throws a `RangeError` (HTTP 422). Events without an `id` are never deduplicated.
+- **Unknown policy fields are rejected.** Schema validation fails (HTTP 400) on an unrecognized field in `policy` or `policy.tenureTiers`.
+- **A `VESTING` event dated before the scheduled vesting date ends the waiting period early.**
+
 ## Deployment Targets
 
 This repository follows the **single zero-I/O core, multi-adapter** pattern and supports four usage/deployment targets:

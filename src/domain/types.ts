@@ -64,6 +64,7 @@ export type LeaveEventType =
   | 'VESTING';
 
 export interface AccrualEvent {
+  /** Idempotency key, unique across all events: exact repeats are ignored, conflicting reuse throws. */
   id?: string;
   type: 'ACCRUAL';
   date: IsoDate;
@@ -151,7 +152,8 @@ export type AuditCode =
   | 'LEAP_YEAR_ANNIVERSARY_ADJUSTED'
   | 'OVERDRAFT_REJECTED'
   | 'OVERDRAFT_ALLOWED'
-  | 'POST_TERMINATION_EVENT_IGNORED';
+  | 'POST_TERMINATION_EVENT_IGNORED'
+  | 'DUPLICATE_EVENT_IGNORED';
 
 export interface AuditEntry {
   date: IsoDate;

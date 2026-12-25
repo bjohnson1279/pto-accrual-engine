@@ -395,4 +395,79 @@ describe('pto-accrual-engine :: evaluatePtoLedger', () => {
     expect(Hours.from('1.23445', 'HALF_EVEN').toFixed(4)).toBe('1.2344');
     expect(Hours.from('1.23451', 'CEIL').toFixed(4)).toBe('1.2346');
   });
+
+  describe('12. Manual early VESTING event', () => {
+    const employee: EmployeeProfile = { employeeId: 'emp-early-vest', hireDate: '2025-01-01' };
+
+    it('ends the waiting period: usage is allowed and later accruals are not held pending', () => {
+      const result = evaluatePtoLedger({
+        employee,
+        policy: basePolicy({ waitingPeriodDays: 90 }),
+        events: [
+          { type: 'USAGE', date: '2025-01-15', hours: 1 },
+          { type: 'VESTING', date: '2025-02-01' },
+          { type: 'USAGE', date: '2025-02-10', hours: 4 },
+        ],
+        asOfDate: '2025-04-30',
+      });
+
+      // Jan-Apr = 40h accrued, 4h used; the January request is still blocked
+      expect(result.currentBalanceHours).toBe(36);
+      expect(result.pendingVestingHours).toBe(0);
+      expect(result.ytdUsedHours).toBe(4);
+      expect(
+        result.auditTrail.filter((a) => a.code === 'WAITING_PERIOD_USAGE_BLOCKED').map((a) => a.date),
+      ).toEqual(['2025-01-15']);
+      // The scheduled vesting on 2025-04-01 must not vest a second time
+      expect(result.entries.filter((e) => e.type === 'VESTING').map((e) => e.date)).toEqual([
+        '2025-02-01',
+      ]);
+    });
+
+    it('starts accrual in NO_ACCRUAL mode', () => {
+      const result = evaluatePtoLedger({
+        employee,
+        policy: basePolicy({ waitingPeriodDays: 90, waitingPeriodMode: 'NO_ACCRUAL' }),
+        events: [{ type: 'VESTING', date: '2025-02-01' }],
+        asOfDate: '2025-03-31',
+      });
+      expect(result.currentBalanceHours).toBe(20); // Feb + Mar
+    });
+  });
+
+  describe('13. Duplicate event ids', () => {
+    const evaluate = (events: EvaluatePtoLedgerInput['events'], asOfDate = '2025-12-31') =>
+      evaluatePtoLedger({
+        employee: { employeeId: 'emp-dup', hireDate: '2025-01-01' },
+        policy: basePolicy(),
+        events,
+        asOfDate,
+      });
+
+    it('applies an identical repeated event once and audits the duplicate', () => {
+      const result = evaluate([
+        { id: 'req-1', type: 'USAGE', date: '2025-06-30', hours: 8 },
+        { hours: 8, date: '2025-06-30', type: 'USAGE', id: 'req-1' },
+      ]);
+      expect(result.ytdUsedHours).toBe(8);
+      expect(result.entries.filter((e) => e.type === 'USAGE')).toHaveLength(1);
+      expect(
+        result.auditTrail.filter((a) => a.code === 'DUPLICATE_EVENT_IGNORED').map((a) => a.details),
+      ).toEqual([{ eventId: 'req-1', eventType: 'USAGE' }]);
+    });
+
+    it('rejects different events that share an id, regardless of asOfDate', () => {
+      const events: EvaluatePtoLedgerInput['events'] = [
+        { id: 'req-1', type: 'USAGE', date: '2025-06-30', hours: 8 },
+        { id: 'req-1', type: 'USAGE', date: '2025-06-30', hours: 4 },
+      ];
+      expect(() => evaluate(events)).toThrow(/req-1/);
+      expect(() => evaluate(events, '2025-01-31')).toThrow(RangeError);
+    });
+
+    it('keeps identical events that have no id', () => {
+      const event = { type: 'USAGE', date: '2025-06-30', hours: 8 } as const;
+      expect(evaluate([event, event]).ytdUsedHours).toBe(16);
+    });
+  });
 });
