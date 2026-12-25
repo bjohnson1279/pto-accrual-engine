@@ -20,6 +20,8 @@ export const WaitingPeriodModeSchema = z.enum(['PENDING_ACCRUAL', 'NO_ACCRUAL'])
 
 export const LeapYearAnniversaryRuleSchema = z.enum(['FEB_28', 'MAR_01']);
 
+export const TerminationBalanceActionSchema = z.enum(['RETAIN', 'PAY_OUT', 'FORFEIT']);
+
 export const TenureTierSchema = z.strictObject({
   minMonths: z.number().int().min(0),
   annualHours: z.number().min(0),
@@ -48,6 +50,7 @@ export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
       ),
     prorateTenureChanges: z.boolean().optional(),
     excludeUnpaidLeaveFromTenure: z.boolean().optional(),
+    terminationBalanceAction: TerminationBalanceActionSchema.optional(),
     maxBalanceCapHours: z.number().min(0).optional(),
     carryoverCapHours: z.number().min(0).optional(),
     allowNegativeBalance: z.boolean(),

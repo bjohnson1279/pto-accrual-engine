@@ -24,6 +24,7 @@ import type {
   LeaveEvent,
   LeaveEventType,
   LedgerEntry,
+  LedgerEntryType,
   PtoLedgerResult,
   PtoPolicy,
   TenureTier,
@@ -41,6 +42,8 @@ const EVENT_PRIORITY: Record<LeaveEventType, number> = {
 
 // A new policy governs everything else on its effective date
 const POLICY_CHANGE_PRIORITY = 0;
+// The final balance is settled after everything else on the termination date
+const TERMINATION_PRIORITY = 7;
 
 function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== 'object') {
@@ -93,7 +96,7 @@ function computeEntryId(
   ledgerId: string,
   seq: number,
   date: IsoDate,
-  type: LeaveEventType,
+  type: LedgerEntryType,
   ruleId: string,
   delta: Hours,
 ): string {
@@ -355,6 +358,14 @@ interface PolicyChangeItem {
   span: PolicySpan;
 }
 
+interface TerminationItem {
+  kind: 'TERMINATION';
+  date: DateTime<true>;
+  isoDate: IsoDate;
+  priority: number;
+  order: number;
+}
+
 interface UserEventItem {
   kind: 'USER_EVENT';
   date: DateTime<true>;
@@ -369,6 +380,7 @@ type TimelineItem =
   | ScheduledResetItem
   | ScheduledVestingItem
   | PolicyChangeItem
+  | TerminationItem
   | UserEventItem;
 
 /** A policy with defaults resolved, in force from `start` until the next span starts. */
@@ -596,7 +608,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   let entrySeq = 0;
   const pushEntry = (
     date: IsoDate,
-    type: LeaveEventType,
+    type: LedgerEntryType,
     delta: Hours,
     balanceAfter: Hours,
     ruleId: string,
@@ -755,6 +767,17 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         periodsPerYear: period.periodsPerYear,
       });
     }
+  }
+
+  // 5. Generate the termination settlement
+  if (terminationDate && terminationDate <= asOfDate) {
+    timeline.push({
+      kind: 'TERMINATION',
+      date: terminationDate,
+      isoDate: formatIsoDate(terminationDate),
+      priority: TERMINATION_PRIORITY,
+      order: orderCounter++,
+    });
   }
 
   // Sort timeline deterministically
@@ -1087,7 +1110,30 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     }
   };
 
-  // 5. Execute timeline chronologically
+  const handleTermination = (date: IsoDate): void => {
+    const action = rules.policy.terminationBalanceAction ?? 'RETAIN';
+    if (action === 'RETAIN' || !currentBalance.isPositive()) {
+      return;
+    }
+
+    const settled = currentBalance;
+    currentBalance = Hours.zero();
+    if (action === 'PAY_OUT') {
+      pushEntry(date, 'PAYOUT', settled.neg(), currentBalance, 'TERMINATION_PAYOUT');
+    } else {
+      ytdExpired = ytdExpired.add(settled, rules.roundingMode);
+      pushEntry(date, 'EXPIRATION', settled.neg(), currentBalance, 'TERMINATION_FORFEITURE');
+    }
+    pushAudit(
+      date,
+      'TERMINATION_BALANCE_SETTLED',
+      action === 'PAY_OUT' ? 'TERMINATION_PAYOUT' : 'TERMINATION_FORFEITURE',
+      `${action === 'PAY_OUT' ? 'Paid out' : 'Forfeited'} ${settled.toFixed(4)}h on termination`,
+      { action, settledHours: settled.toNumber() },
+    );
+  };
+
+  // 6. Execute timeline chronologically
   for (const item of timeline) {
     if (item.kind === 'POLICY_CHANGE') {
       pushAudit(
@@ -1100,6 +1146,11 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       rules = item.span;
       // Tiers of different policies are not comparable
       lastTierMinMonths = null;
+      continue;
+    }
+
+    if (item.kind === 'TERMINATION') {
+      handleTermination(item.isoDate);
       continue;
     }
 

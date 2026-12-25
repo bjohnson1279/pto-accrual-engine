@@ -11,6 +11,7 @@ export {
   RoundingModeSchema,
   StatusChangeSchema,
   TenureTierSchema,
+  TerminationBalanceActionSchema,
   WaitingPeriodModeSchema,
   parseEvaluatePtoLedgerInput,
   parsePtoPolicy,

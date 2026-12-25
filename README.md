@@ -130,6 +130,18 @@ Use `employee.statusChanges` for moves into and out of unpaid leave. Each `effec
 - Carryover resets, expirations and the waiting period stay on schedule.
 - Leave counts toward tenure. Set `"excludeUnpaidLeaveFromTenure": true` in the policy to move each later tenure tier back one day per day of leave. Anniversary resets still use the original hire date.
 
+## Balance at Termination
+
+`terminationBalanceAction` in the policy decides what happens to a positive balance on `employee.terminationDate`, after that day's accrual and usage:
+
+| Value | Effect |
+|---|---|
+| `RETAIN` (default) | The balance stays on the ledger. |
+| `PAY_OUT` | A `PAYOUT` entry takes the balance to zero. The engine works in hours, so apply the pay rate to that entry. |
+| `FORFEIT` | An `EXPIRATION` entry takes the balance to zero. Many jurisdictions restrict this. |
+
+A negative balance is never settled. Hours still in the waiting period are not paid out or forfeited: they stay in `pendingVestingHours` for the caller to handle.
+
 ## Policy Changes
 
 `policy` applies from the hire date. Add later changes with the top-level `policyChanges`, each carrying the complete new policy:
