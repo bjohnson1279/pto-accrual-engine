@@ -71,6 +71,27 @@ describe('Zod policy & input schemas', () => {
       }),
     ).toThrow(/maxCap/);
   });
+
+  it('applies the same strict policy schema inside policyChanges', () => {
+    const policy = {
+      accrualFrequency: 'MONTHLY',
+      resetBasis: 'CALENDAR_YEAR',
+      waitingPeriodDays: 0,
+      tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+      allowNegativeBalance: false,
+      maxOverdraftHours: 0,
+    };
+    const parse = (changed: object) =>
+      parseEvaluatePtoLedgerInput({
+        employee: { employeeId: 'e1', hireDate: '2025-01-01' },
+        policy,
+        policyChanges: [{ effectiveDate: '2025-07-01', policy: changed }],
+        events: [],
+        asOfDate: '2025-12-31',
+      });
+    expect(parse(policy).policyChanges).toHaveLength(1);
+    expect(() => parse({ ...policy, carryoverCap: 40 })).toThrow(/carryoverCap/);
+  });
 });
 
 describe('Strict Zero-I/O boundary in src/domain/', () => {

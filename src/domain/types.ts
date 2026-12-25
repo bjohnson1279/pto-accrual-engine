@@ -130,9 +130,19 @@ export type LeaveEvent =
   | ExpirationEvent
   | VestingEvent;
 
+export interface PolicyChange {
+  /** First day the new policy applies. */
+  effectiveDate: IsoDate;
+  /** The complete new policy. Waiting period settings are ignored: those come from the policy at hire. */
+  policy: PtoPolicy;
+}
+
 export interface EvaluatePtoLedgerInput {
   employee: EmployeeProfile;
+  /** Policy in force from the hire date. */
   policy: PtoPolicy;
+  /** Later policy changes, in strictly ascending date order and all after hireDate. */
+  policyChanges?: PolicyChange[];
   events: readonly LeaveEvent[];
   asOfDate: IsoDate;
 }
@@ -163,7 +173,8 @@ export type AuditCode =
   | 'OVERDRAFT_REJECTED'
   | 'OVERDRAFT_ALLOWED'
   | 'POST_TERMINATION_EVENT_IGNORED'
-  | 'DUPLICATE_EVENT_IGNORED';
+  | 'DUPLICATE_EVENT_IGNORED'
+  | 'POLICY_CHANGED';
 
 export interface AuditEntry {
   date: IsoDate;
