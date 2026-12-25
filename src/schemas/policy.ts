@@ -46,6 +46,7 @@ export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
         },
         { message: 'tenureTiers must be strictly sorted by minMonths ascending' },
       ),
+    prorateTenureChanges: z.boolean().optional(),
     maxBalanceCapHours: z.number().min(0).optional(),
     carryoverCapHours: z.number().min(0).optional(),
     allowNegativeBalance: z.boolean(),

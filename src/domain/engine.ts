@@ -193,6 +193,36 @@ function splitByFte(
   return segments;
 }
 
+interface AccrualSegment extends FteSegment {
+  tier: TenureTier;
+}
+
+/** Splits segments on the day a new tenure tier is reached. */
+function splitByTier(
+  segments: readonly FteSegment[],
+  tierOn: (date: DateTime<true>) => TenureTier,
+): AccrualSegment[] {
+  const result: AccrualSegment[] = [];
+  for (const segment of segments) {
+    const lastTier = tierOn(segment.end);
+    let start = segment.start;
+    let tier = tierOn(start);
+    // Tenure only grows, so the segment is done once it reaches its last tier
+    while (tier !== lastTier) {
+      let next = start;
+      while (tierOn(next) === tier) {
+        next = next.plus({ days: 1 }) as DateTime<true>;
+      }
+      const end = next.minus({ days: 1 }) as DateTime<true>;
+      result.push({ ...segment, start, end, days: inclusiveDaysBetween(start, end), tier });
+      start = next;
+      tier = tierOn(start);
+    }
+    result.push({ ...segment, start, days: inclusiveDaysBetween(start, segment.end), tier });
+  }
+  return result;
+}
+
 interface ScheduledAccrualItem {
   kind: 'SCHEDULED_ACCRUAL';
   date: DateTime<true>;
@@ -849,6 +879,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     applyCappedCredit(date, accrualHours, ruleId, 'ACCRUAL', true, note);
   };
 
+  const tierOn = (date: DateTime<true>): TenureTier =>
+    selectTenureTier(rules.sortedTiers, completedTenureMonths(hireDate, date, rules.leapYearRule));
+
   const evaluateTierForDate = (dateDt: DateTime<true>, dateIso: IsoDate): TenureTier => {
     const months = completedTenureMonths(hireDate, dateDt, rules.leapYearRule);
     const tier = selectTenureTier(rules.sortedTiers, months);
@@ -973,12 +1006,16 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
     if (item.kind === 'SCHEDULED_ACCRUAL') {
       const tier = evaluateTierForDate(item.date, item.isoDate);
+      const segments: AccrualSegment[] = rules.policy.prorateTenureChanges
+        ? splitByTier(item.fteSegments, tierOn)
+        : item.fteSegments.map((segment) => ({ ...segment, tier }));
+
       // Sum the parts unrounded, so a split period is rounded only once
-      const rawPeriodHours = item.fteSegments
+      const rawPeriodHours = segments
         .reduce(
           (sum, segment) =>
             sum.plus(
-              new Decimal(tier.annualHours)
+              new Decimal(segment.tier.annualHours)
                 .div(item.periodsPerYear)
                 .times(segment.fteRatio)
                 .times(segment.days),
@@ -1020,6 +1057,28 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
             accrualHours: accrualHours.toNumber(),
           },
         );
+      }
+
+      if (segments[0]!.tier !== tier) {
+        for (const segment of segments) {
+          const segmentStart = formatIsoDate(segment.start);
+          const segmentEnd = formatIsoDate(segment.end);
+          pushAudit(
+            item.isoDate,
+            'TENURE_CHANGE_PRORATION',
+            'TENURE_CHANGE_PRORATION',
+            `Accrued ${segment.days}/${item.totalPeriodDays} days at ${segment.tier.annualHours}h/yr (${segment.tier.minMonths}m tier) for ${segmentStart}..${segmentEnd}`,
+            {
+              segmentStart,
+              segmentEnd,
+              segmentDays: segment.days,
+              totalPeriodDays: item.totalPeriodDays,
+              fteRatio: segment.fteRatio,
+              minMonths: segment.tier.minMonths,
+              annualHours: segment.tier.annualHours,
+            },
+          );
+        }
       }
 
       if (item.activeDays < item.totalPeriodDays) {
