@@ -140,6 +140,21 @@ describe('Strict Zero-I/O boundary in src/domain/', () => {
     }
   });
 
+  it('accepts every accrual frequency and a weekly anchor date', () => {
+    for (const accrualFrequency of ['WEEKLY', 'QUARTERLY', 'ANNUAL_GRANT']) {
+      const policy = parsePtoPolicy({
+        accrualFrequency,
+        resetBasis: 'CALENDAR_YEAR',
+        waitingPeriodDays: 0,
+        tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+        allowNegativeBalance: false,
+        maxOverdraftHours: 0,
+        weeklyAnchorDate: '2025-01-06',
+      });
+      expect(policy.accrualFrequency).toBe(accrualFrequency);
+    }
+  });
+
   it('accepts rehires and rejects unknown rehire fields', () => {
     const parse = (rehire: object) =>
       parseEvaluatePtoLedgerInput({

@@ -5,9 +5,13 @@ export type { IsoDate, LeapYearAnniversaryRule } from './dates.js';
 export { Hours, INTERNAL_PRECISION_DP, type RoundingMode } from './hours.js';
 
 export type AccrualFrequency =
+  | 'WEEKLY'
   | 'PER_PAY_PERIOD_BIWEEKLY'
   | 'SEMI_MONTHLY'
   | 'MONTHLY'
+  | 'QUARTERLY'
+  /** Credits a year's hours up front, on the first day of each policy year (see resetBasis). */
+  | 'ANNUAL_GRANT'
   | 'HOURS_WORKED';
 
 export type ResetBasis = 'CALENDAR_YEAR' | 'HIRE_ANNIVERSARY';
@@ -103,6 +107,8 @@ export interface PtoPolicy {
   leapYearAnniversaryRule?: LeapYearAnniversaryRule;
   /** Standard annual worked hours used to compute per-hour accrual rate for HOURS_WORKED (default 2080). */
   standardAnnualHours?: number;
+  /** Optional first day of a WEEKLY window (defaults to Jan 1 of hire year). */
+  weeklyAnchorDate?: IsoDate;
   /** Optional anchor date for PER_PAY_PERIOD_BIWEEKLY windows (defaults to Jan 1 of hire year). */
   biweeklyAnchorDate?: IsoDate;
 }

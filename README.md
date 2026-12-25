@@ -98,6 +98,32 @@ flowchart LR
 - **Unknown policy fields are rejected.** Schema validation fails (HTTP 400) on an unrecognized field in `policy` or `policy.tenureTiers`.
 - **A `VESTING` event dated before the scheduled vesting date ends the waiting period early.**
 
+## Accrual Frequencies
+
+`accrualFrequency` in the policy decides when hours are credited:
+
+| Value | Credited |
+|---|---|
+| `WEEKLY` | 1/52 of `annualHours` at the end of each 7-day period, counted from `weeklyAnchorDate` |
+| `PER_PAY_PERIOD_BIWEEKLY` | 1/26 at the end of each 14-day period, counted from `biweeklyAnchorDate` |
+| `SEMI_MONTHLY` | 1/24 on the 15th and the last day of each month |
+| `MONTHLY` | 1/12 on the last day of each month |
+| `QUARTERLY` | 1/4 on the last day of each calendar quarter |
+| `ANNUAL_GRANT` | All of `annualHours` up front, on the first day of each policy year |
+| `HOURS_WORKED` | Per hour worked, from `ACCRUAL` events |
+
+Both anchor dates default to January 1 of the hire year.
+
+### Annual Grants
+
+The policy year follows `resetBasis`, and the grant posts after that day's carryover reset. For use-it-or-lose-it, set `carryoverCapHours` to 0.
+
+- With `CALENDAR_YEAR`, a mid-year hire gets a grant on the hire date, pro-rated by the days left in the year.
+- The tenure tier and FTE ratio on the grant date set the size. Later changes do not adjust it, and `prorateTenureChanges` has no effect. Use an `ADJUSTMENT` event to correct a grant.
+- A grant due during unpaid leave, or during a `NO_ACCRUAL` waiting period, posts when that ends, pro-rated from that day. Leave that starts after the grant does not reduce it.
+- A grant covers its whole policy year. If the policy changes before then, nothing more is scheduled until that year ends.
+- Termination does not take back unused hours. `terminationBalanceAction` applies to the whole balance.
+
 ## Mid-Period Tenure Increases
 
 By default, a tenure tier reached partway through an accrual period applies to the whole period. Set `"prorateTenureChanges": true` in the policy to apply it only from the day it is reached. Each part then accrues by its share of days, with one `TENURE_CHANGE_PRORATION` audit row per part. `HOURS_WORKED` accrual is not affected: it uses the tier on the event date.
