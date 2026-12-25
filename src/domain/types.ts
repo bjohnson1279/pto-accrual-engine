@@ -46,6 +46,11 @@ export interface PtoPolicy {
   waitingPeriodMode?: WaitingPeriodMode;
   /** Sorted array of tenure tiers by minMonths ascending. */
   tenureTiers: TenureTier[];
+  /**
+   * Whether a tenure tier reached mid-period applies only from the day it is reached.
+   * Default false: the tier at the end of the period applies to the whole period.
+   */
+  prorateTenureChanges?: boolean;
   /** Optional ceiling on available balance; accrual clips cleanly at this cap. */
   maxBalanceCapHours?: number;
   /** Optional max hours rolled into the new policy year; excess expires explicitly. */
@@ -162,6 +167,7 @@ export type AuditCode =
   | 'FTE_SCALING'
   | 'FTE_CHANGE_PRORATION'
   | 'TENURE_TIER_CHANGE'
+  | 'TENURE_CHANGE_PRORATION'
   | 'WAITING_PERIOD_PENDING'
   | 'WAITING_PERIOD_NO_ACCRUAL'
   | 'WAITING_PERIOD_USAGE_BLOCKED'

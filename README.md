@@ -98,6 +98,10 @@ flowchart LR
 - **Unknown policy fields are rejected.** Schema validation fails (HTTP 400) on an unrecognized field in `policy` or `policy.tenureTiers`.
 - **A `VESTING` event dated before the scheduled vesting date ends the waiting period early.**
 
+## Mid-Period Tenure Increases
+
+By default, a tenure tier reached partway through an accrual period applies to the whole period. Set `"prorateTenureChanges": true` in the policy to apply it only from the day it is reached. Each part then accrues by its share of days, with one `TENURE_CHANGE_PRORATION` audit row per part. `HOURS_WORKED` accrual is not affected: it uses the tier on the event date.
+
 ## FTE Changes
 
 `employee.fteRatio` applies from the hire date. Add later changes with `fteChanges`:
