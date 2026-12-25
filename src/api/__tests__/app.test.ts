@@ -78,6 +78,31 @@ describe('pto-accrual-engine :: Fastify API adapter (buildApp)', () => {
     expect(body.title).toBe('Validation Error');
   });
 
+  it('returns 400 naming the field when a policy field is misspelled', async () => {
+    app = buildApp({ logger: false, enableDocs: false });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/pto/evaluate',
+      payload: {
+        employee: { employeeId: 'emp-typo', hireDate: '2025-01-01' },
+        policy: {
+          accrualFrequency: 'MONTHLY',
+          resetBasis: 'CALENDAR_YEAR',
+          waitingPeriodDays: 0,
+          tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+          carryoverCap: 40,
+          allowNegativeBalance: false,
+          maxOverdraftHours: 0,
+        },
+        events: [],
+        asOfDate: '2025-01-31',
+      },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().detail).toContain('carryoverCap');
+  });
+
   it('returns RFC 7807 422 problem+json on domain RangeError (e.g., terminationDate before hireDate)', async () => {
     app = buildApp({ logger: false, enableDocs: false });
     const res = await app.inject({

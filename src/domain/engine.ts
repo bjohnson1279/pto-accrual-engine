@@ -60,6 +60,30 @@ function computeLedgerId(input: EvaluatePtoLedgerInput): string {
   return createHash('sha256').update(canonicalJson).digest('hex');
 }
 
+/**
+ * Finds events that repeat an earlier event's id. An exact repeat is a safe
+ * retry; the same id on different content is ambiguous, so it throws.
+ */
+function findDuplicateEvents(events: readonly LeaveEvent[]): Set<number> {
+  const contentById = new Map<string, string>();
+  const duplicates = new Set<number>();
+  events.forEach((event, index) => {
+    if (event.id === undefined) {
+      return;
+    }
+    const content = JSON.stringify(canonicalize(event));
+    const existing = contentById.get(event.id);
+    if (existing === undefined) {
+      contentById.set(event.id, content);
+    } else if (existing === content) {
+      duplicates.add(index);
+    } else {
+      throw new RangeError(`Event id "${event.id}" is used by events with different content`);
+    }
+  });
+  return duplicates;
+}
+
 function computeEntryId(
   ledgerId: string,
   seq: number,
@@ -258,6 +282,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
   const ledgerId = computeLedgerId(input);
   const { employee, policy, events } = input;
+  const duplicateEvents = findDuplicateEvents(events);
 
   if (asOfDate < hireDate) {
     const zero = Hours.zero();
@@ -336,7 +361,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   };
 
   // 1. Add user-supplied events up to asOfDate
-  for (const event of events) {
+  for (const [index, event] of events.entries()) {
     const eventDt = parseIsoDate(event.date, 'event.date');
     if (eventDt > asOfDate) {
       continue;
@@ -351,6 +376,16 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
           eventType: event.type,
           terminationDate: employee.terminationDate!,
         },
+      );
+      continue;
+    }
+    if (duplicateEvents.has(index)) {
+      pushAudit(
+        event.date,
+        'DUPLICATE_EVENT_IGNORED',
+        'EVENT_ID_DEDUPLICATION',
+        `Ignored repeated ${event.type} event with id "${event.id}" on ${event.date}`,
+        { eventId: event.id!, eventType: event.type },
       );
       continue;
     }
@@ -466,6 +501,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   let ytdUsed = Hours.zero();
   let ytdExpired = Hours.zero();
   let lastTierMinMonths: number | null = null;
+  // Set by the scheduled vesting date or an earlier explicit VESTING event, whichever comes first
+  let vested = policy.waitingPeriodDays === 0;
 
   const applyCappedCredit = (
     date: IsoDate,
@@ -578,6 +615,8 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   };
 
   const handleVesting = (date: IsoDate, note?: string): void => {
+    const wasVestedEarly = !vested && date < formatIsoDate(vestingDate);
+    vested = true;
     const pendingBefore = pendingVesting;
     if (pendingBefore.isPositive()) {
       pendingVesting = Hours.zero();
@@ -604,7 +643,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       date,
       'VESTING_UNLOCKED',
       'PROBATION_VESTING_UNLOCK',
-      `Waiting period (${policy.waitingPeriodDays}d) elapsed on ${date}; unlocked ${pendingBefore.toFixed(4)}h`,
+      `Waiting period (${policy.waitingPeriodDays}d) ${wasVestedEarly ? 'ended early' : 'elapsed'} on ${date}; unlocked ${pendingBefore.toFixed(4)}h`,
       {
         waitingPeriodDays: policy.waitingPeriodDays,
         unlockedHours: pendingBefore.toNumber(),
@@ -613,15 +652,12 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
   };
 
   const handleAccrualAmount = (
-    dateDt: DateTime<true>,
     date: IsoDate,
     accrualHours: Hours,
     ruleId: string,
     note?: string,
   ): void => {
-    const inWaitingPeriod = policy.waitingPeriodDays > 0 && dateDt < vestingDate;
-
-    if (inWaitingPeriod) {
+    if (!vested) {
       if (waitingPeriodMode === 'NO_ACCRUAL') {
         pushAudit(
           date,
@@ -687,13 +723,13 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     return tier;
   };
 
-  const handleUsage = (dateDt: DateTime<true>, event: UsageEvent): void => {
+  const handleUsage = (event: UsageEvent): void => {
     if (event.hours < 0) {
       throw new RangeError(`USAGE event hours must be >= 0, received: ${event.hours}`);
     }
     const requested = Hours.from(event.hours, roundingMode);
 
-    if (policy.waitingPeriodDays > 0 && dateDt < vestingDate) {
+    if (!vested) {
       pushAudit(
         event.date,
         'WAITING_PERIOD_USAGE_BLOCKED',
@@ -766,7 +802,9 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     }
 
     if (item.kind === 'SCHEDULED_VESTING') {
-      handleVesting(item.isoDate);
+      if (!vested) {
+        handleVesting(item.isoDate);
+      }
       continue;
     }
 
@@ -811,7 +849,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       }
 
       const ruleId = `ACCRUAL_${policy.accrualFrequency}_T${tier.minMonths}M`;
-      handleAccrualAmount(item.date, item.isoDate, accrualHours, ruleId);
+      handleAccrualAmount(item.isoDate, accrualHours, ruleId);
       continue;
     }
 
@@ -845,11 +883,11 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
           accrualHours = Hours.zero();
         }
 
-        handleAccrualAmount(item.date, item.isoDate, accrualHours, ruleId, accrualEv.note);
+        handleAccrualAmount(item.isoDate, accrualHours, ruleId, accrualEv.note);
         break;
       }
       case 'USAGE': {
-        handleUsage(item.date, ev as UsageEvent);
+        handleUsage(ev as UsageEvent);
         break;
       }
       case 'ADJUSTMENT': {

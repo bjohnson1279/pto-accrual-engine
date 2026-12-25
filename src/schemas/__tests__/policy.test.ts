@@ -53,6 +53,24 @@ describe('Zod policy & input schemas', () => {
       }),
     ).toThrow(/YYYY-MM-DD/);
   });
+
+  it('rejects unknown policy and tenure tier fields instead of dropping them', () => {
+    const policy = {
+      accrualFrequency: 'MONTHLY',
+      resetBasis: 'CALENDAR_YEAR',
+      waitingPeriodDays: 0,
+      tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+      allowNegativeBalance: false,
+      maxOverdraftHours: 0,
+    };
+    expect(() => parsePtoPolicy({ ...policy, carryoverCap: 40 })).toThrow(/carryoverCap/);
+    expect(() =>
+      parsePtoPolicy({
+        ...policy,
+        tenureTiers: [{ minMonths: 0, annualHours: 120, maxCap: 40 }],
+      }),
+    ).toThrow(/maxCap/);
+  });
 });
 
 describe('Strict Zero-I/O boundary in src/domain/', () => {

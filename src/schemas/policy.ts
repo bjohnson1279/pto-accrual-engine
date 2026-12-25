@@ -20,13 +20,13 @@ export const WaitingPeriodModeSchema = z.enum(['PENDING_ACCRUAL', 'NO_ACCRUAL'])
 
 export const LeapYearAnniversaryRuleSchema = z.enum(['FEB_28', 'MAR_01']);
 
-export const TenureTierSchema = z.object({
+export const TenureTierSchema = z.strictObject({
   minMonths: z.number().int().min(0),
   annualHours: z.number().min(0),
 });
 
 export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
-  .object({
+  .strictObject({
     policyId: z.string().min(1).optional(),
     accrualFrequency: AccrualFrequencySchema,
     resetBasis: ResetBasisSchema,
