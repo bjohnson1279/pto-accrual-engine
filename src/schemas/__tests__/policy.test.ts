@@ -171,6 +171,26 @@ describe('Strict Zero-I/O boundary in src/domain/', () => {
     expect(() => parse(1.5)).toThrow(/carryoverExpiresAfterMonths/);
   });
 
+  it('accepts annual limits and rejects negative ones', () => {
+    const parse = (limits: object) =>
+      parsePtoPolicy({
+        accrualFrequency: 'HOURS_WORKED',
+        resetBasis: 'CALENDAR_YEAR',
+        waitingPeriodDays: 0,
+        tenureTiers: [{ minMonths: 0, annualHours: 1 }],
+        standardAnnualHours: 30,
+        allowNegativeBalance: false,
+        maxOverdraftHours: 0,
+        ...limits,
+      });
+    expect(parse({ maxAnnualAccrualHours: 40, maxAnnualUsageHours: 40 })).toMatchObject({
+      maxAnnualAccrualHours: 40,
+      maxAnnualUsageHours: 40,
+    });
+    expect(() => parse({ maxAnnualAccrualHours: -1 })).toThrow(/maxAnnualAccrualHours/);
+    expect(() => parse({ maxAnnualUsageHours: -1 })).toThrow(/maxAnnualUsageHours/);
+  });
+
   it('accepts rehires and rejects unknown rehire fields', () => {
     const parse = (rehire: object) =>
       parseEvaluatePtoLedgerInput({

@@ -95,6 +95,10 @@ export interface PtoPolicy {
   terminationBalanceAction?: TerminationBalanceAction;
   /** Optional ceiling on available balance; accrual clips cleanly at this cap. */
   maxBalanceCapHours?: number;
+  /** Optional limit on hours accrued per policy year; accrual stops there until the next reset. */
+  maxAnnualAccrualHours?: number;
+  /** Optional limit on hours used per policy year; usage that would pass it is rejected. */
+  maxAnnualUsageHours?: number;
   /** Optional max hours rolled into the new policy year; excess expires explicitly. */
   carryoverCapHours?: number;
   /**
@@ -237,7 +241,9 @@ export type AuditCode =
   | 'UNPAID_LEAVE_USAGE_BLOCKED'
   | 'TERMINATION_BALANCE_SETTLED'
   | 'REHIRED'
-  | 'CARRYOVER_EXPIRED';
+  | 'CARRYOVER_EXPIRED'
+  | 'ANNUAL_ACCRUAL_CAP_CLIPPED'
+  | 'ANNUAL_USAGE_CAP_REJECTED';
 
 export interface AuditEntry {
   date: IsoDate;
