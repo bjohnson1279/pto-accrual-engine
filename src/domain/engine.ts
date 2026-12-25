@@ -519,6 +519,18 @@ function resolvePolicy(policy: PtoPolicy, start: DateTime<true>): PolicySpan {
     );
   }
 
+  if (policy.maxAnnualAccrualHours !== undefined && policy.maxAnnualAccrualHours < 0) {
+    throw new RangeError(
+      `maxAnnualAccrualHours must be >= 0, received: ${policy.maxAnnualAccrualHours}`,
+    );
+  }
+
+  if (policy.maxAnnualUsageHours !== undefined && policy.maxAnnualUsageHours < 0) {
+    throw new RangeError(
+      `maxAnnualUsageHours must be >= 0, received: ${policy.maxAnnualUsageHours}`,
+    );
+  }
+
   const { carryoverExpiresAfterMonths } = policy;
   if (
     carryoverExpiresAfterMonths !== undefined &&
@@ -1218,27 +1230,55 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     );
   };
 
+  /** Returns the part of an accrual that fits under maxAnnualAccrualHours. */
+  const clipToAnnualAccrual = (date: IsoDate, intended: Hours): Hours => {
+    if (rules.policy.maxAnnualAccrualHours === undefined) {
+      return intended;
+    }
+    const cap = Hours.from(rules.policy.maxAnnualAccrualHours, rules.roundingMode);
+    const remaining = Hours.max(Hours.zero(), cap.sub(ytdAccrued, rules.roundingMode));
+    if (!intended.gt(remaining)) {
+      return intended;
+    }
+    const clipped = intended.sub(remaining, rules.roundingMode);
+    pushAudit(
+      date,
+      'ANNUAL_ACCRUAL_CAP_CLIPPED',
+      'MAX_ANNUAL_ACCRUAL_APPLIED',
+      `Clipped ${clipped.toFixed(4)}h of ${intended.toFixed(4)}h accrual to stay within maxAnnualAccrualHours (${cap.toFixed(4)}h)`,
+      {
+        intendedHours: intended.toNumber(),
+        creditedHours: remaining.toNumber(),
+        clippedHours: clipped.toNumber(),
+        maxAnnualAccrualHours: cap.toNumber(),
+      },
+    );
+    return remaining;
+  };
+
   const handleAccrualAmount = (
     date: IsoDate,
-    accrualHours: Hours,
-    ruleId: string,
+    intendedHours: Hours,
+    baseRuleId: string,
     note?: string,
   ): void => {
-    if (!vested) {
-      if (waitingPeriod.waitingPeriodMode === 'NO_ACCRUAL') {
-        pushAudit(
-          date,
-          'WAITING_PERIOD_NO_ACCRUAL',
-          'WAITING_PERIOD_NO_ACCRUAL',
-          `Skipped ${accrualHours.toFixed(4)}h accrual on ${date} during probationary waiting period (vests ${formatIsoDate(waitingPeriod.vestingDate)})`,
-          {
-            skippedHours: accrualHours.toNumber(),
-            vestingDate: formatIsoDate(waitingPeriod.vestingDate),
-          },
-        );
-        return;
-      }
+    if (!vested && waitingPeriod.waitingPeriodMode === 'NO_ACCRUAL') {
+      pushAudit(
+        date,
+        'WAITING_PERIOD_NO_ACCRUAL',
+        'WAITING_PERIOD_NO_ACCRUAL',
+        `Skipped ${intendedHours.toFixed(4)}h accrual on ${date} during probationary waiting period (vests ${formatIsoDate(waitingPeriod.vestingDate)})`,
+        {
+          skippedHours: intendedHours.toNumber(),
+          vestingDate: formatIsoDate(waitingPeriod.vestingDate),
+        },
+      );
+      return;
+    }
 
+    const accrualHours = clipToAnnualAccrual(date, intendedHours);
+
+    if (!vested) {
       // PENDING_ACCRUAL
       pendingVesting = pendingVesting.add(accrualHours, rules.roundingMode);
       ytdAccrued = ytdAccrued.add(accrualHours, rules.roundingMode);
@@ -1264,6 +1304,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
       return;
     }
 
+    const ruleId = accrualHours.lt(intendedHours) ? 'MAX_ANNUAL_ACCRUAL_APPLIED' : baseRuleId;
     applyCappedCredit(date, accrualHours, ruleId, 'ACCRUAL', true, note);
   };
 
@@ -1328,6 +1369,26 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         { requestedHours: requested.toNumber() },
       );
       return;
+    }
+
+    if (rules.policy.maxAnnualUsageHours !== undefined) {
+      const cap = Hours.from(rules.policy.maxAnnualUsageHours, rules.roundingMode);
+      const remaining = Hours.max(Hours.zero(), cap.sub(ytdUsed, rules.roundingMode));
+      if (requested.gt(remaining)) {
+        pushAudit(
+          event.date,
+          'ANNUAL_USAGE_CAP_REJECTED',
+          'MAX_ANNUAL_USAGE_GUARD',
+          `Rejected usage of ${requested.toFixed(4)}h on ${event.date}: ${remaining.toFixed(4)}h left of maxAnnualUsageHours (${cap.toFixed(4)}h) this policy year`,
+          {
+            requestedHours: requested.toNumber(),
+            usedHours: ytdUsed.toNumber(),
+            remainingHours: remaining.toNumber(),
+            maxAnnualUsageHours: cap.toNumber(),
+          },
+        );
+        return;
+      }
     }
 
     const projected = currentBalance.sub(requested, rules.roundingMode);

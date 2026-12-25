@@ -124,6 +124,32 @@ The policy year follows `resetBasis`, and the grant posts after that day's carry
 - A grant covers its whole policy year. If the policy changes before then, nothing more is scheduled until that year ends.
 - Termination does not take back unused hours. `terminationBalanceAction` applies to the whole balance.
 
+## Annual Limits
+
+Two optional policy settings limit a policy year, which follows `resetBasis`:
+
+| Setting | Effect |
+|---|---|
+| `maxAnnualAccrualHours` | Accrual stops at this many hours for the year, even after some are used. The rest is not credited and is audited as `ANNUAL_ACCRUAL_CAP_CLIPPED`. |
+| `maxAnnualUsageHours` | Usage that would pass this total is rejected in full and audited as `ANNUAL_USAGE_CAP_REJECTED`, with the hours still available. |
+
+`maxBalanceCapHours` is separate: it limits the balance at any one time, and accrual resumes once hours are used.
+
+Many sick leave laws use these limits. For one hour per 30 worked, up to 40 a year:
+
+```json
+"accrualFrequency": "HOURS_WORKED",
+"tenureTiers": [{ "minMonths": 0, "annualHours": 1 }],
+"standardAnnualHours": 30,
+"maxAnnualAccrualHours": 40,
+"maxAnnualUsageHours": 40
+```
+
+- `ADJUSTMENT` events do not count toward either limit, and carried hours do not count as accrued.
+- Limits are not scaled by FTE.
+- A rehire in the same policy year continues that year's totals.
+- The engine does not know any state's rules. Check the limits for each location before setting them.
+
 ## Expiring Carryover
 
 `carryoverCapHours` limits how many hours carry into a new policy year. Set `carryoverExpiresAfterMonths` to also give the carried hours a use-by date:

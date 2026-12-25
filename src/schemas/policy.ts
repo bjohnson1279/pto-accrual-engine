@@ -55,6 +55,8 @@ export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
     excludeUnpaidLeaveFromTenure: z.boolean().optional(),
     terminationBalanceAction: TerminationBalanceActionSchema.optional(),
     maxBalanceCapHours: z.number().min(0).optional(),
+    maxAnnualAccrualHours: z.number().min(0).optional(),
+    maxAnnualUsageHours: z.number().min(0).optional(),
     carryoverCapHours: z.number().min(0).optional(),
     carryoverExpiresAfterMonths: z.number().int().min(1).optional(),
     allowNegativeBalance: z.boolean(),
