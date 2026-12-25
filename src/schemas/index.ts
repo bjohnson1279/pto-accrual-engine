@@ -3,6 +3,7 @@ export {
   EmployeeProfileSchema,
   EvaluateLeaveLedgersInputSchema,
   EvaluatePtoLedgerInputSchema,
+  ForecastPtoRequestsInputSchema,
   FteChangeSchema,
   LeapYearAnniversaryRuleSchema,
   LeaveEventSchema,
@@ -10,6 +11,7 @@ export {
   LeaveTypePlanSchema,
   PolicyChangeSchema,
   PtoPolicySchema,
+  PtoRequestSchema,
   RehireSchema,
   ResetBasisSchema,
   RoundingModeSchema,
@@ -19,5 +21,6 @@ export {
   WaitingPeriodModeSchema,
   parseEvaluateLeaveLedgersInput,
   parseEvaluatePtoLedgerInput,
+  parseForecastPtoRequestsInput,
   parsePtoPolicy,
 } from './policy.js';

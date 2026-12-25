@@ -1,4 +1,5 @@
 export { evaluatePtoLedger } from './engine.js';
+export { forecastPtoRequests } from './forecast.js';
 export { evaluateLeaveLedgers } from './leave-types.js';
 export { Hours, INTERNAL_PRECISION_DP, toDecimalRounding, type RoundingMode } from './hours.js';
 export {
@@ -25,6 +26,9 @@ export type {
   EvaluateLeaveLedgersInput,
   EvaluatePtoLedgerInput,
   ExpirationEvent,
+  ForecastPtoRequestsInput,
+  ForecastResult,
+  ForecastedRequest,
   FteChange,
   LeaveEvent,
   LeaveEventType,
@@ -37,7 +41,9 @@ export type {
   ExpiringCarryover,
   PtoLedgerResult,
   PtoPolicy,
+  PtoRequest,
   Rehire,
+  RequestProblem,
   ResetBasis,
   StatusChange,
   TenureTier,

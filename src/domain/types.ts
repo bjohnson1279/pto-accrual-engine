@@ -314,3 +314,50 @@ export interface LeaveLedgersResult {
   /** One ledger per leave type, in the order requested. */
   ledgers: Array<PtoLedgerResult & { leaveType: string }>;
 }
+
+/** Time off that is not approved yet. All of its days are covered, or none are. */
+export interface PtoRequest {
+  /** Unique in the forecast. */
+  requestId: string;
+  days: Array<{ date: IsoDate; hours: number }>;
+}
+
+/** Same input as a ledger evaluation. USAGE events after asOfDate count as time already booked. */
+export interface ForecastPtoRequestsInput extends EvaluatePtoLedgerInput {
+  /** Pending requests in priority order, such as the order they were submitted. */
+  requests: readonly PtoRequest[];
+}
+
+/** Usage that would be rejected if the request were approved. */
+export interface RequestProblem {
+  date: IsoDate;
+  code: AuditCode;
+  message: string;
+  details: AuditEntry['details'];
+  /** Whose hours would be rejected: this request's, or time that was already promised. */
+  affects: 'THIS_REQUEST' | 'EARLIER_REQUEST' | 'BOOKED_TIME';
+  /** The earlier request, when affects is EARLIER_REQUEST. */
+  requestId?: string;
+  /** The booked event's id, when affects is BOOKED_TIME and the event has one. */
+  eventId?: string;
+}
+
+export interface ForecastedRequest {
+  requestId: string;
+  status: 'COVERED' | 'NOT_COVERED';
+  /** Projected balance at the end of the request's last day, without this request. */
+  balanceBeforeHours: number;
+  /** The same balance with this request. Omitted when it is not covered. */
+  balanceAfterHours?: number;
+  problems: RequestProblem[];
+}
+
+export interface ForecastResult {
+  employeeId: string;
+  leaveType?: string;
+  asOfDate: IsoDate;
+  /** Balance on asOfDate, before any later booked time or requests. */
+  currentBalanceHours: number;
+  /** One result per request, in the order given. */
+  requests: ForecastedRequest[];
+}

@@ -9,8 +9,13 @@ import {
 } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { evaluatePtoLedger } from '../domain/engine.js';
+import { forecastPtoRequests } from '../domain/forecast.js';
 import { evaluateLeaveLedgers } from '../domain/leave-types.js';
-import { EvaluateLeaveLedgersInputSchema, EvaluatePtoLedgerInputSchema } from '../schemas/policy.js';
+import {
+  EvaluateLeaveLedgersInputSchema,
+  EvaluatePtoLedgerInputSchema,
+  ForecastPtoRequestsInputSchema,
+} from '../schemas/policy.js';
 
 export interface BuildAppOptions {
   logger?: boolean;
@@ -123,6 +128,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const { exact: _exact, ...serializable } = result;
         return serializable;
       },
+    );
+
+    typedApp.post(
+      '/v1/pto/forecast',
+      {
+        schema: {
+          summary: 'Check whether pending requests will be covered on their dates',
+          body: ForecastPtoRequestsInputSchema,
+        },
+      },
+      async (request) => forecastPtoRequests(request.body),
     );
 
     typedApp.post(
