@@ -1,0 +1,79 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { parseEvaluatePtoLedgerInput, parsePtoPolicy } from '../policy.js';
+
+describe('Zod policy & input schemas', () => {
+  it('validates a well-formed PtoPolicy', () => {
+    const policy = parsePtoPolicy({
+      policyId: 'us-salaried-2025',
+      accrualFrequency: 'MONTHLY',
+      resetBasis: 'CALENDAR_YEAR',
+      waitingPeriodDays: 90,
+      tenureTiers: [
+        { minMonths: 0, annualHours: 120 },
+        { minMonths: 36, annualHours: 160 },
+      ],
+      maxBalanceCapHours: 240,
+      carryoverCapHours: 40,
+      allowNegativeBalance: false,
+      maxOverdraftHours: 0,
+    });
+    expect(policy.policyId).toBe('us-salaried-2025');
+  });
+
+  it('rejects unsorted tenureTiers and invalid ISO dates', () => {
+    expect(() =>
+      parsePtoPolicy({
+        accrualFrequency: 'MONTHLY',
+        resetBasis: 'CALENDAR_YEAR',
+        waitingPeriodDays: 0,
+        tenureTiers: [
+          { minMonths: 36, annualHours: 160 },
+          { minMonths: 0, annualHours: 120 },
+        ],
+        allowNegativeBalance: false,
+        maxOverdraftHours: 0,
+      }),
+    ).toThrow(/sorted/i);
+
+    expect(() =>
+      parseEvaluatePtoLedgerInput({
+        employee: { employeeId: 'e1', hireDate: '01/15/2025' },
+        policy: {
+          accrualFrequency: 'MONTHLY',
+          resetBasis: 'CALENDAR_YEAR',
+          waitingPeriodDays: 0,
+          tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+          allowNegativeBalance: false,
+          maxOverdraftHours: 0,
+        },
+        events: [],
+        asOfDate: '2025-12-31',
+      }),
+    ).toThrow(/YYYY-MM-DD/);
+  });
+});
+
+describe('Strict Zero-I/O boundary in src/domain/', () => {
+  it('only imports decimal.js, luxon, node:crypto, and internal domain modules', () => {
+    const domainDir = join(process.cwd(), 'src', 'domain');
+    const files = readdirSync(domainDir).filter((f) => f.endsWith('.ts'));
+    const allowedExternal = new Set(['decimal.js', 'luxon', 'node:crypto']);
+    const importRegex = /from\s+['"]([^'"]+)['"]/g;
+
+    for (const file of files) {
+      const content = readFileSync(join(domainDir, file), 'utf8');
+      for (const match of content.matchAll(importRegex)) {
+        const spec = match[1]!;
+        if (spec.startsWith('./')) {
+          continue;
+        }
+        expect(
+          allowedExternal.has(spec),
+          `Forbidden import "${spec}" in src/domain/${file}`,
+        ).toBe(true);
+      }
+    }
+  });
+});

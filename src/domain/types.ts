@@ -1,0 +1,184 @@
+import type { IsoDate, LeapYearAnniversaryRule } from './dates.js';
+import type { Hours, RoundingMode } from './hours.js';
+
+export type { IsoDate, LeapYearAnniversaryRule } from './dates.js';
+export { Hours, INTERNAL_PRECISION_DP, type RoundingMode } from './hours.js';
+
+export type AccrualFrequency =
+  | 'PER_PAY_PERIOD_BIWEEKLY'
+  | 'SEMI_MONTHLY'
+  | 'MONTHLY'
+  | 'HOURS_WORKED';
+
+export type ResetBasis = 'CALENDAR_YEAR' | 'HIRE_ANNIVERSARY';
+
+export type WaitingPeriodMode = 'PENDING_ACCRUAL' | 'NO_ACCRUAL';
+
+export interface TenureTier {
+  minMonths: number;
+  annualHours: number;
+}
+
+export interface EmployeeProfile {
+  employeeId: string;
+  hireDate: IsoDate;
+  terminationDate?: IsoDate;
+  /** Full-time equivalent ratio between 0.0 and 1.0 (default 1.0). */
+  fteRatio?: number;
+}
+
+export interface PtoPolicy {
+  policyId?: string;
+  accrualFrequency: AccrualFrequency;
+  resetBasis: ResetBasis;
+  /** Probationary waiting period in calendar days before balance vests / usage is allowed. */
+  waitingPeriodDays: number;
+  /** Behavior during waiting period: accumulate in pendingVestingHours (default) or accrue 0. */
+  waitingPeriodMode?: WaitingPeriodMode;
+  /** Sorted array of tenure tiers by minMonths ascending. */
+  tenureTiers: TenureTier[];
+  /** Optional ceiling on available balance; accrual clips cleanly at this cap. */
+  maxBalanceCapHours?: number;
+  /** Optional max hours rolled into the new policy year; excess expires explicitly. */
+  carryoverCapHours?: number;
+  /** Whether usage may take the balance below zero. */
+  allowNegativeBalance: boolean;
+  /** Maximum negative balance allowed when allowNegativeBalance is true (positive number, e.g. 40 allows down to -40). */
+  maxOverdraftHours: number;
+  /** Deterministic rounding mode for internal 4-decimal Hours calculations (default HALF_UP). */
+  roundingMode?: RoundingMode;
+  /** Deterministic rule for Feb 29 hire dates on non-leap years (default FEB_28). */
+  leapYearAnniversaryRule?: LeapYearAnniversaryRule;
+  /** Standard annual worked hours used to compute per-hour accrual rate for HOURS_WORKED (default 2080). */
+  standardAnnualHours?: number;
+  /** Optional anchor date for PER_PAY_PERIOD_BIWEEKLY windows (defaults to Jan 1 of hire year). */
+  biweeklyAnchorDate?: IsoDate;
+}
+
+export type LeaveEventType =
+  | 'ACCRUAL'
+  | 'USAGE'
+  | 'ADJUSTMENT'
+  | 'CARRYOVER_RESET'
+  | 'EXPIRATION'
+  | 'VESTING';
+
+export interface AccrualEvent {
+  id?: string;
+  type: 'ACCRUAL';
+  date: IsoDate;
+  /** Explicit hours credited (if provided directly). */
+  hours?: number;
+  /** Hours worked in the period (used when policy.accrualFrequency === 'HOURS_WORKED'). */
+  hoursWorked?: number;
+  note?: string;
+}
+
+export interface UsageEvent {
+  id?: string;
+  type: 'USAGE';
+  date: IsoDate;
+  hours: number;
+  note?: string;
+}
+
+export interface AdjustmentEvent {
+  id?: string;
+  type: 'ADJUSTMENT';
+  date: IsoDate;
+  hours: number;
+  reason?: string;
+}
+
+export interface CarryoverResetEvent {
+  id?: string;
+  type: 'CARRYOVER_RESET';
+  date: IsoDate;
+  note?: string;
+}
+
+export interface ExpirationEvent {
+  id?: string;
+  type: 'EXPIRATION';
+  date: IsoDate;
+  hours: number;
+  note?: string;
+}
+
+export interface VestingEvent {
+  id?: string;
+  type: 'VESTING';
+  date: IsoDate;
+  note?: string;
+}
+
+export type LeaveEvent =
+  | AccrualEvent
+  | UsageEvent
+  | AdjustmentEvent
+  | CarryoverResetEvent
+  | ExpirationEvent
+  | VestingEvent;
+
+export interface EvaluatePtoLedgerInput {
+  employee: EmployeeProfile;
+  policy: PtoPolicy;
+  events: readonly LeaveEvent[];
+  asOfDate: IsoDate;
+}
+
+export interface LedgerEntry {
+  entryId: string;
+  date: IsoDate;
+  type: LeaveEventType;
+  deltaHours: number;
+  balanceAfterHours: number;
+  ruleId: string;
+  note?: string;
+}
+
+export type AuditCode =
+  | 'MID_PERIOD_PRORATION'
+  | 'FTE_SCALING'
+  | 'TENURE_TIER_CHANGE'
+  | 'WAITING_PERIOD_PENDING'
+  | 'WAITING_PERIOD_NO_ACCRUAL'
+  | 'WAITING_PERIOD_USAGE_BLOCKED'
+  | 'VESTING_UNLOCKED'
+  | 'MAX_BALANCE_CAP_CLIPPED'
+  | 'CARRYOVER_RESET'
+  | 'CARRYOVER_CAP_EXPIRATION'
+  | 'LEAP_YEAR_ANNIVERSARY_ADJUSTED'
+  | 'OVERDRAFT_REJECTED'
+  | 'OVERDRAFT_ALLOWED'
+  | 'POST_TERMINATION_EVENT_IGNORED';
+
+export interface AuditEntry {
+  date: IsoDate;
+  code: AuditCode;
+  ruleId: string;
+  message: string;
+  details: Record<string, string | number | boolean>;
+}
+
+export interface PtoLedgerResult {
+  ledgerId: string;
+  employeeId: string;
+  policyId: string;
+  asOfDate: IsoDate;
+  currentBalanceHours: number;
+  pendingVestingHours: number;
+  ytdAccruedHours: number;
+  ytdUsedHours: number;
+  ytdExpiredHours: number;
+  /** Exact Hours value objects for callers needing Decimal-backed arithmetic. */
+  exact: {
+    currentBalance: Hours;
+    pendingVesting: Hours;
+    ytdAccrued: Hours;
+    ytdUsed: Hours;
+    ytdExpired: Hours;
+  };
+  entries: LedgerEntry[];
+  auditTrail: AuditEntry[];
+}

@@ -1,0 +1,901 @@
+import { createHash } from 'node:crypto';
+import { Decimal } from 'decimal.js';
+import type { DateTime } from 'luxon';
+import {
+  completedTenureMonths,
+  formatIsoDate,
+  generateAccrualPeriods,
+  getAnniversaryDateForYear,
+  inclusiveDaysBetween,
+  parseIsoDate,
+  type IsoDate,
+  type LeapYearAnniversaryRule,
+} from './dates.js';
+import { Hours, type RoundingMode } from './hours.js';
+import type {
+  AccrualEvent,
+  AdjustmentEvent,
+  AuditCode,
+  AuditEntry,
+  EvaluatePtoLedgerInput,
+  ExpirationEvent,
+  LeaveEvent,
+  LeaveEventType,
+  LedgerEntry,
+  PtoLedgerResult,
+  PtoPolicy,
+  TenureTier,
+  UsageEvent,
+} from './types.js';
+
+const EVENT_PRIORITY: Record<LeaveEventType, number> = {
+  CARRYOVER_RESET: 1,
+  VESTING: 2,
+  ACCRUAL: 3,
+  ADJUSTMENT: 4,
+  USAGE: 5,
+  EXPIRATION: 6,
+};
+
+function canonicalize(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalize);
+  }
+  const obj = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(obj).sort()) {
+    const v = obj[key];
+    if (v !== undefined) {
+      sorted[key] = canonicalize(v);
+    }
+  }
+  return sorted;
+}
+
+function computeLedgerId(input: EvaluatePtoLedgerInput): string {
+  const canonicalJson = JSON.stringify(canonicalize(input));
+  return createHash('sha256').update(canonicalJson).digest('hex');
+}
+
+function computeEntryId(
+  ledgerId: string,
+  seq: number,
+  date: IsoDate,
+  type: LeaveEventType,
+  ruleId: string,
+  delta: Hours,
+): string {
+  const payload = `${ledgerId}:${seq}:${date}:${type}:${ruleId}:${delta.toFixed(4)}`;
+  return `le_${createHash('sha256').update(payload).digest('hex').slice(0, 16)}`;
+}
+
+function selectTenureTier(sortedTiers: readonly TenureTier[], tenureMonths: number): TenureTier {
+  let active = sortedTiers[0]!;
+  for (const tier of sortedTiers) {
+    if (tenureMonths >= tier.minMonths) {
+      active = tier;
+    } else {
+      break;
+    }
+  }
+  return active;
+}
+
+interface ScheduledAccrualItem {
+  kind: 'SCHEDULED_ACCRUAL';
+  date: DateTime<true>;
+  isoDate: IsoDate;
+  priority: number;
+  order: number;
+  periodStart: DateTime<true>;
+  periodEnd: DateTime<true>;
+  activeDays: number;
+  totalPeriodDays: number;
+  periodsPerYear: number;
+}
+
+interface ScheduledResetItem {
+  kind: 'SCHEDULED_RESET';
+  date: DateTime<true>;
+  isoDate: IsoDate;
+  priority: number;
+  order: number;
+  adjustedForLeapYear: boolean;
+}
+
+interface ScheduledVestingItem {
+  kind: 'SCHEDULED_VESTING';
+  date: DateTime<true>;
+  isoDate: IsoDate;
+  priority: number;
+  order: number;
+}
+
+interface UserEventItem {
+  kind: 'USER_EVENT';
+  date: DateTime<true>;
+  isoDate: IsoDate;
+  priority: number;
+  order: number;
+  event: LeaveEvent;
+}
+
+type TimelineItem =
+  | ScheduledAccrualItem
+  | ScheduledResetItem
+  | ScheduledVestingItem
+  | UserEventItem;
+
+function validatePolicyAndEmployee(input: EvaluatePtoLedgerInput): {
+  hireDate: DateTime<true>;
+  asOfDate: DateTime<true>;
+  terminationDate?: DateTime<true>;
+  fteRatio: number;
+  sortedTiers: TenureTier[];
+  roundingMode: RoundingMode;
+  leapYearRule: LeapYearAnniversaryRule;
+  policyId: string;
+} {
+  const { employee, policy } = input;
+  const hireDate = parseIsoDate(employee.hireDate, 'employee.hireDate');
+  const asOfDate = parseIsoDate(input.asOfDate, 'asOfDate');
+  const terminationDate = employee.terminationDate
+    ? parseIsoDate(employee.terminationDate, 'employee.terminationDate')
+    : undefined;
+
+  if (terminationDate && terminationDate < hireDate) {
+    throw new RangeError(
+      `terminationDate (${employee.terminationDate}) cannot precede hireDate (${employee.hireDate})`,
+    );
+  }
+
+  const fteRatio = employee.fteRatio ?? 1.0;
+  if (!Number.isFinite(fteRatio) || fteRatio < 0 || fteRatio > 1) {
+    throw new RangeError(`fteRatio must be between 0.0 and 1.0, received: ${fteRatio}`);
+  }
+
+  if (!Number.isInteger(policy.waitingPeriodDays) || policy.waitingPeriodDays < 0) {
+    throw new RangeError(
+      `waitingPeriodDays must be a non-negative integer, received: ${policy.waitingPeriodDays}`,
+    );
+  }
+
+  if (!Number.isFinite(policy.maxOverdraftHours) || policy.maxOverdraftHours < 0) {
+    throw new RangeError(
+      `maxOverdraftHours must be >= 0, received: ${policy.maxOverdraftHours}`,
+    );
+  }
+
+  if (policy.maxBalanceCapHours !== undefined && policy.maxBalanceCapHours < 0) {
+    throw new RangeError(
+      `maxBalanceCapHours must be >= 0, received: ${policy.maxBalanceCapHours}`,
+    );
+  }
+
+  if (policy.carryoverCapHours !== undefined && policy.carryoverCapHours < 0) {
+    throw new RangeError(
+      `carryoverCapHours must be >= 0, received: ${policy.carryoverCapHours}`,
+    );
+  }
+
+  if (policy.tenureTiers.length === 0) {
+    throw new RangeError('policy.tenureTiers must contain at least one tier');
+  }
+
+  const sortedTiers = [...policy.tenureTiers].sort((a, b) => a.minMonths - b.minMonths);
+  for (const tier of sortedTiers) {
+    if (tier.minMonths < 0 || tier.annualHours < 0) {
+      throw new RangeError(
+        `Invalid tenure tier: minMonths=${tier.minMonths}, annualHours=${tier.annualHours}`,
+      );
+    }
+  }
+
+  return {
+    hireDate,
+    asOfDate,
+    terminationDate,
+    fteRatio,
+    sortedTiers,
+    roundingMode: policy.roundingMode ?? 'HALF_UP',
+    leapYearRule: policy.leapYearAnniversaryRule ?? 'FEB_28',
+    policyId: policy.policyId ?? 'default-pto-policy',
+  };
+}
+
+function buildResetDates(
+  policy: PtoPolicy,
+  hireDate: DateTime<true>,
+  effectiveEnd: DateTime<true>,
+  leapYearRule: LeapYearAnniversaryRule,
+): Array<{ date: DateTime<true>; adjustedForLeapYear: boolean }> {
+  const resets: Array<{ date: DateTime<true>; adjustedForLeapYear: boolean }> = [];
+
+  if (policy.resetBasis === 'CALENDAR_YEAR') {
+    for (let year = hireDate.year + 1; year <= effectiveEnd.year; year++) {
+      const jan1 = parseIsoDate(`${year}-01-01`, 'resetDate');
+      if (jan1 > hireDate && jan1 <= effectiveEnd) {
+        resets.push({ date: jan1, adjustedForLeapYear: false });
+      }
+    }
+    return resets;
+  }
+
+  // HIRE_ANNIVERSARY
+  for (let year = hireDate.year + 1; year <= effectiveEnd.year + 1; year++) {
+    const anniv = getAnniversaryDateForYear(hireDate, year, leapYearRule);
+    if (anniv.date > effectiveEnd) {
+      break;
+    }
+    if (anniv.date > hireDate) {
+      resets.push(anniv);
+    }
+  }
+
+  return resets;
+}
+
+/**
+ * Pure, deterministic, zero-I/O PTO ledger evaluator.
+ * Simulates scheduled accruals, waiting-period vesting, tenure-tier cliffs,
+ * FTE scaling, mid-period pro-ration, balance caps, carryover resets/expirations,
+ * and overdraft guardrails up to `asOfDate`.
+ */
+export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResult {
+  const {
+    hireDate,
+    asOfDate,
+    terminationDate,
+    fteRatio,
+    sortedTiers,
+    roundingMode,
+    leapYearRule,
+    policyId,
+  } = validatePolicyAndEmployee(input);
+
+  const ledgerId = computeLedgerId(input);
+  const { employee, policy, events } = input;
+
+  if (asOfDate < hireDate) {
+    const zero = Hours.zero();
+    return {
+      ledgerId,
+      employeeId: employee.employeeId,
+      policyId,
+      asOfDate: input.asOfDate,
+      currentBalanceHours: 0,
+      pendingVestingHours: 0,
+      ytdAccruedHours: 0,
+      ytdUsedHours: 0,
+      ytdExpiredHours: 0,
+      exact: {
+        currentBalance: zero,
+        pendingVesting: zero,
+        ytdAccrued: zero,
+        ytdUsed: zero,
+        ytdExpired: zero,
+      },
+      entries: [],
+      auditTrail: [],
+    };
+  }
+
+  const effectiveEnd =
+    terminationDate && terminationDate < asOfDate ? terminationDate : asOfDate;
+
+  const vestingDate =
+    policy.waitingPeriodDays > 0
+      ? (hireDate.plus({ days: policy.waitingPeriodDays }) as DateTime<true>)
+      : hireDate;
+
+  const waitingPeriodMode = policy.waitingPeriodMode ?? 'PENDING_ACCRUAL';
+
+  const timeline: TimelineItem[] = [];
+  let orderCounter = 0;
+
+  // Collect explicit user-supplied event dates for deduplication of auto-resets/auto-vesting
+  const explicitResetDates = new Set<IsoDate>();
+  const explicitVestingDates = new Set<IsoDate>();
+
+  const auditTrail: AuditEntry[] = [];
+  const entries: LedgerEntry[] = [];
+
+  const pushAudit = (
+    date: IsoDate,
+    code: AuditCode,
+    ruleId: string,
+    message: string,
+    details: Record<string, string | number | boolean>,
+  ): void => {
+    auditTrail.push({ date, code, ruleId, message, details });
+  };
+
+  let entrySeq = 0;
+  const pushEntry = (
+    date: IsoDate,
+    type: LeaveEventType,
+    delta: Hours,
+    balanceAfter: Hours,
+    ruleId: string,
+    note?: string,
+  ): void => {
+    entrySeq += 1;
+    const entry: LedgerEntry = {
+      entryId: computeEntryId(ledgerId, entrySeq, date, type, ruleId, delta),
+      date,
+      type,
+      deltaHours: delta.toNumber(),
+      balanceAfterHours: balanceAfter.toNumber(),
+      ruleId,
+      ...(note !== undefined ? { note } : {}),
+    };
+    entries.push(entry);
+  };
+
+  // 1. Add user-supplied events up to asOfDate
+  for (const event of events) {
+    const eventDt = parseIsoDate(event.date, 'event.date');
+    if (eventDt > asOfDate) {
+      continue;
+    }
+    if (terminationDate && eventDt > terminationDate) {
+      pushAudit(
+        event.date,
+        'POST_TERMINATION_EVENT_IGNORED',
+        'TERMINATION_BOUNDARY',
+        `Ignored ${event.type} event on ${event.date} after terminationDate ${employee.terminationDate}`,
+        {
+          eventType: event.type,
+          terminationDate: employee.terminationDate!,
+        },
+      );
+      continue;
+    }
+    if (event.type === 'CARRYOVER_RESET') {
+      explicitResetDates.add(event.date);
+    } else if (event.type === 'VESTING') {
+      explicitVestingDates.add(event.date);
+    }
+
+    timeline.push({
+      kind: 'USER_EVENT',
+      date: eventDt,
+      isoDate: event.date,
+      priority: EVENT_PRIORITY[event.type],
+      order: orderCounter++,
+      event,
+    });
+  }
+
+  // 2. Generate scheduled carryover reset events
+  const scheduledResets = buildResetDates(policy, hireDate, effectiveEnd, leapYearRule);
+  for (const reset of scheduledResets) {
+    const iso = formatIsoDate(reset.date);
+    if (!explicitResetDates.has(iso)) {
+      timeline.push({
+        kind: 'SCHEDULED_RESET',
+        date: reset.date,
+        isoDate: iso,
+        priority: EVENT_PRIORITY.CARRYOVER_RESET,
+        order: orderCounter++,
+        adjustedForLeapYear: reset.adjustedForLeapYear,
+      });
+    }
+  }
+
+  // 3. Generate scheduled vesting event if waitingPeriodDays > 0
+  if (policy.waitingPeriodDays > 0 && vestingDate <= effectiveEnd) {
+    const vestIso = formatIsoDate(vestingDate);
+    if (!explicitVestingDates.has(vestIso)) {
+      timeline.push({
+        kind: 'SCHEDULED_VESTING',
+        date: vestingDate,
+        isoDate: vestIso,
+        priority: EVENT_PRIORITY.VESTING,
+        order: orderCounter++,
+      });
+    }
+  }
+
+  // 4. Generate scheduled periodic accrual events
+  if (policy.accrualFrequency !== 'HOURS_WORKED') {
+    const periods = generateAccrualPeriods(
+      policy.accrualFrequency,
+      hireDate,
+      effectiveEnd,
+      policy.biweeklyAnchorDate,
+    );
+
+    for (const period of periods) {
+      let postDate: DateTime<true>;
+      let activeEnd: DateTime<true>;
+
+      if (period.end <= effectiveEnd) {
+        postDate = period.end;
+        activeEnd = period.end;
+      } else if (terminationDate && terminationDate >= period.start && terminationDate < period.end) {
+        // Mid-period termination: pro-rate final period up to terminationDate
+        postDate = terminationDate;
+        activeEnd = terminationDate;
+      } else {
+        // Incomplete period as of asOfDate
+        continue;
+      }
+
+      const activeStart = period.start < hireDate ? hireDate : period.start;
+      if (activeEnd < activeStart) {
+        continue;
+      }
+
+      const totalPeriodDays = inclusiveDaysBetween(period.start, period.end);
+      const activeDays = inclusiveDaysBetween(activeStart, activeEnd);
+
+      timeline.push({
+        kind: 'SCHEDULED_ACCRUAL',
+        date: postDate,
+        isoDate: formatIsoDate(postDate),
+        priority: EVENT_PRIORITY.ACCRUAL,
+        order: orderCounter++,
+        periodStart: period.start,
+        periodEnd: period.end,
+        activeDays,
+        totalPeriodDays,
+        periodsPerYear: period.periodsPerYear,
+      });
+    }
+  }
+
+  // Sort timeline deterministically
+  timeline.sort((a, b) => {
+    if (a.isoDate !== b.isoDate) {
+      return a.isoDate < b.isoDate ? -1 : 1;
+    }
+    if (a.priority !== b.priority) {
+      return a.priority - b.priority;
+    }
+    return a.order - b.order;
+  });
+
+  // Simulation state
+  let currentBalance = Hours.zero();
+  let pendingVesting = Hours.zero();
+  let ytdAccrued = Hours.zero();
+  let ytdUsed = Hours.zero();
+  let ytdExpired = Hours.zero();
+  let lastTierMinMonths: number | null = null;
+
+  const applyCappedCredit = (
+    date: IsoDate,
+    intended: Hours,
+    baseRuleId: string,
+    entryType: LeaveEventType,
+    countInYtdAccrued: boolean,
+    note?: string,
+  ): void => {
+    if (policy.maxBalanceCapHours !== undefined) {
+      const cap = Hours.from(policy.maxBalanceCapHours, roundingMode);
+      const projected = currentBalance.add(intended, roundingMode);
+      if (projected.gt(cap)) {
+        const allowed = Hours.max(Hours.zero(), cap.sub(currentBalance, roundingMode));
+        const clipped = intended.sub(allowed, roundingMode);
+        currentBalance = currentBalance.add(allowed, roundingMode);
+        if (countInYtdAccrued) {
+          ytdAccrued = ytdAccrued.add(allowed, roundingMode);
+        }
+        pushEntry(date, entryType, allowed, currentBalance, 'MAX_BALANCE_CAP_APPLIED', note);
+        pushAudit(
+          date,
+          'MAX_BALANCE_CAP_CLIPPED',
+          'MAX_BALANCE_CAP_APPLIED',
+          `Clipped ${clipped.toFixed(4)}h of ${intended.toFixed(4)}h credit to stay within maxBalanceCapHours (${cap.toFixed(4)}h)`,
+          {
+            intendedHours: intended.toNumber(),
+            creditedHours: allowed.toNumber(),
+            clippedHours: clipped.toNumber(),
+            maxBalanceCapHours: cap.toNumber(),
+          },
+        );
+        return;
+      }
+    }
+
+    currentBalance = currentBalance.add(intended, roundingMode);
+    if (countInYtdAccrued) {
+      ytdAccrued = ytdAccrued.add(intended, roundingMode);
+    }
+    pushEntry(date, entryType, intended, currentBalance, baseRuleId, note);
+  };
+
+  const handleReset = (date: IsoDate, adjustedForLeapYear: boolean, note?: string): void => {
+    // New policy year begins: reset YTD counters before logging rollover expiration
+    ytdAccrued = Hours.zero();
+    ytdUsed = Hours.zero();
+    ytdExpired = Hours.zero();
+
+    if (adjustedForLeapYear) {
+      pushAudit(
+        date,
+        'LEAP_YEAR_ANNIVERSARY_ADJUSTED',
+        `LEAP_YEAR_${leapYearRule}`,
+        `Adjusted Feb 29 hire anniversary to ${date} in non-leap year using rule ${leapYearRule}`,
+        {
+          hireDate: employee.hireDate,
+          adjustedDate: date,
+          rule: leapYearRule,
+        },
+      );
+    }
+
+    const balanceBeforeReset = currentBalance;
+
+    if (policy.carryoverCapHours !== undefined) {
+      const cap = Hours.from(policy.carryoverCapHours, roundingMode);
+      if (currentBalance.gt(cap)) {
+        const excess = currentBalance.sub(cap, roundingMode);
+        currentBalance = cap;
+        ytdExpired = ytdExpired.add(excess, roundingMode);
+
+        pushEntry(
+          date,
+          'EXPIRATION',
+          excess.neg(),
+          currentBalance,
+          'CARRYOVER_CAP_EXPIRATION',
+          `Expired ${excess.toFixed(4)}h exceeding carryover cap of ${cap.toFixed(4)}h`,
+        );
+        pushAudit(
+          date,
+          'CARRYOVER_CAP_EXPIRATION',
+          'CARRYOVER_CAP_EXPIRATION',
+          `Balance ${balanceBeforeReset.toFixed(4)}h exceeded carryoverCapHours (${cap.toFixed(4)}h); expired ${excess.toFixed(4)}h`,
+          {
+            balanceBeforeResetHours: balanceBeforeReset.toNumber(),
+            carryoverCapHours: cap.toNumber(),
+            expiredHours: excess.toNumber(),
+          },
+        );
+      }
+    }
+
+    const resetRuleId =
+      policy.resetBasis === 'CALENDAR_YEAR'
+        ? 'RESET_CALENDAR_YEAR'
+        : 'RESET_HIRE_ANNIVERSARY';
+    pushEntry(date, 'CARRYOVER_RESET', Hours.zero(), currentBalance, resetRuleId, note);
+    pushAudit(
+      date,
+      'CARRYOVER_RESET',
+      resetRuleId,
+      `Carryover reset (${policy.resetBasis}) completed with ${currentBalance.toFixed(4)}h carried forward`,
+      {
+        resetBasis: policy.resetBasis,
+        carriedOverHours: currentBalance.toNumber(),
+      },
+    );
+  };
+
+  const handleVesting = (date: IsoDate, note?: string): void => {
+    const pendingBefore = pendingVesting;
+    if (pendingBefore.isPositive()) {
+      pendingVesting = Hours.zero();
+      applyCappedCredit(
+        date,
+        pendingBefore,
+        'PROBATION_VESTING_UNLOCK',
+        'VESTING',
+        false,
+        note ?? `Unlocked ${pendingBefore.toFixed(4)}h from probationary pending balance`,
+      );
+    } else {
+      pushEntry(
+        date,
+        'VESTING',
+        Hours.zero(),
+        currentBalance,
+        'PROBATION_VESTING_UNLOCK',
+        note ?? 'Probationary waiting period completed',
+      );
+    }
+
+    pushAudit(
+      date,
+      'VESTING_UNLOCKED',
+      'PROBATION_VESTING_UNLOCK',
+      `Waiting period (${policy.waitingPeriodDays}d) elapsed on ${date}; unlocked ${pendingBefore.toFixed(4)}h`,
+      {
+        waitingPeriodDays: policy.waitingPeriodDays,
+        unlockedHours: pendingBefore.toNumber(),
+      },
+    );
+  };
+
+  const handleAccrualAmount = (
+    dateDt: DateTime<true>,
+    date: IsoDate,
+    accrualHours: Hours,
+    ruleId: string,
+    note?: string,
+  ): void => {
+    const inWaitingPeriod = policy.waitingPeriodDays > 0 && dateDt < vestingDate;
+
+    if (inWaitingPeriod) {
+      if (waitingPeriodMode === 'NO_ACCRUAL') {
+        pushAudit(
+          date,
+          'WAITING_PERIOD_NO_ACCRUAL',
+          'WAITING_PERIOD_NO_ACCRUAL',
+          `Skipped ${accrualHours.toFixed(4)}h accrual on ${date} during probationary waiting period (vests ${formatIsoDate(vestingDate)})`,
+          {
+            skippedHours: accrualHours.toNumber(),
+            vestingDate: formatIsoDate(vestingDate),
+          },
+        );
+        return;
+      }
+
+      // PENDING_ACCRUAL
+      pendingVesting = pendingVesting.add(accrualHours, roundingMode);
+      ytdAccrued = ytdAccrued.add(accrualHours, roundingMode);
+      pushEntry(
+        date,
+        'ACCRUAL',
+        accrualHours,
+        currentBalance,
+        'WAITING_PERIOD_PENDING',
+        note ?? `Held in pending vesting balance until ${formatIsoDate(vestingDate)}`,
+      );
+      pushAudit(
+        date,
+        'WAITING_PERIOD_PENDING',
+        'WAITING_PERIOD_PENDING',
+        `Accrued ${accrualHours.toFixed(4)}h into pendingVestingHours (total pending: ${pendingVesting.toFixed(4)}h) until ${formatIsoDate(vestingDate)}`,
+        {
+          accruedHours: accrualHours.toNumber(),
+          pendingVestingHours: pendingVesting.toNumber(),
+          vestingDate: formatIsoDate(vestingDate),
+        },
+      );
+      return;
+    }
+
+    applyCappedCredit(date, accrualHours, ruleId, 'ACCRUAL', true, note);
+  };
+
+  const evaluateTierForDate = (dateDt: DateTime<true>, dateIso: IsoDate): TenureTier => {
+    const months = completedTenureMonths(hireDate, dateDt, leapYearRule);
+    const tier = selectTenureTier(sortedTiers, months);
+    if (lastTierMinMonths !== null && tier.minMonths !== lastTierMinMonths) {
+      const prevTier = sortedTiers.find((t) => t.minMonths === lastTierMinMonths);
+      pushAudit(
+        dateIso,
+        'TENURE_TIER_CHANGE',
+        `TENURE_TIER_${tier.minMonths}M`,
+        `Tenure reached ${months} months; tier upgraded from ${prevTier?.annualHours ?? 0}h/yr (${lastTierMinMonths}m) to ${tier.annualHours}h/yr (${tier.minMonths}m)`,
+        {
+          tenureMonths: months,
+          previousMinMonths: lastTierMinMonths,
+          previousAnnualHours: prevTier?.annualHours ?? 0,
+          newMinMonths: tier.minMonths,
+          newAnnualHours: tier.annualHours,
+        },
+      );
+    }
+    lastTierMinMonths = tier.minMonths;
+    return tier;
+  };
+
+  const handleUsage = (dateDt: DateTime<true>, event: UsageEvent): void => {
+    if (event.hours < 0) {
+      throw new RangeError(`USAGE event hours must be >= 0, received: ${event.hours}`);
+    }
+    const requested = Hours.from(event.hours, roundingMode);
+
+    if (policy.waitingPeriodDays > 0 && dateDt < vestingDate) {
+      pushAudit(
+        event.date,
+        'WAITING_PERIOD_USAGE_BLOCKED',
+        'WAITING_PERIOD_GUARD',
+        `Blocked usage of ${requested.toFixed(4)}h on ${event.date}: employee is in ${policy.waitingPeriodDays}-day waiting period until ${formatIsoDate(vestingDate)}`,
+        {
+          requestedHours: requested.toNumber(),
+          vestingDate: formatIsoDate(vestingDate),
+          waitingPeriodDays: policy.waitingPeriodDays,
+        },
+      );
+      return;
+    }
+
+    const projected = currentBalance.sub(requested, roundingMode);
+    const floor = policy.allowNegativeBalance
+      ? Hours.from(policy.maxOverdraftHours, roundingMode).neg()
+      : Hours.zero();
+
+    if (projected.lt(floor)) {
+      pushAudit(
+        event.date,
+        'OVERDRAFT_REJECTED',
+        'OVERDRAFT_GUARDRAIL',
+        `Rejected usage of ${requested.toFixed(4)}h on ${event.date}: projected balance ${projected.toFixed(4)}h is below allowed floor ${floor.toFixed(4)}h`,
+        {
+          requestedHours: requested.toNumber(),
+          currentBalanceHours: currentBalance.toNumber(),
+          projectedBalanceHours: projected.toNumber(),
+          allowedFloorHours: floor.toNumber(),
+          allowNegativeBalance: policy.allowNegativeBalance,
+        },
+      );
+      return;
+    }
+
+    currentBalance = projected;
+    ytdUsed = ytdUsed.add(requested, roundingMode);
+    const isOverdraft = currentBalance.isNegative();
+
+    pushEntry(
+      event.date,
+      'USAGE',
+      requested.neg(),
+      currentBalance,
+      isOverdraft ? 'USAGE_OVERDRAFT' : 'USAGE_STANDARD',
+      event.note,
+    );
+
+    if (isOverdraft) {
+      pushAudit(
+        event.date,
+        'OVERDRAFT_ALLOWED',
+        'OVERDRAFT_GUARDRAIL',
+        `Allowed overdraft usage of ${requested.toFixed(4)}h on ${event.date}; balance is now ${currentBalance.toFixed(4)}h (floor: ${floor.toFixed(4)}h)`,
+        {
+          requestedHours: requested.toNumber(),
+          balanceAfterHours: currentBalance.toNumber(),
+          allowedFloorHours: floor.toNumber(),
+        },
+      );
+    }
+  };
+
+  // 5. Execute timeline chronologically
+  for (const item of timeline) {
+    if (item.kind === 'SCHEDULED_RESET') {
+      handleReset(item.isoDate, item.adjustedForLeapYear);
+      continue;
+    }
+
+    if (item.kind === 'SCHEDULED_VESTING') {
+      handleVesting(item.isoDate);
+      continue;
+    }
+
+    if (item.kind === 'SCHEDULED_ACCRUAL') {
+      const tier = evaluateTierForDate(item.date, item.isoDate);
+      const rawPeriodHours = new Decimal(tier.annualHours)
+        .div(item.periodsPerYear)
+        .times(fteRatio)
+        .times(item.activeDays)
+        .div(item.totalPeriodDays);
+
+      const accrualHours = Hours.from(rawPeriodHours, roundingMode);
+
+      if (fteRatio < 1) {
+        pushAudit(
+          item.isoDate,
+          'FTE_SCALING',
+          'FTE_SCALING',
+          `Scaled accrual by FTE ratio ${fteRatio} on ${item.isoDate}`,
+          {
+            fteRatio,
+            annualHoursFullTime: tier.annualHours,
+            accrualHours: accrualHours.toNumber(),
+          },
+        );
+      }
+
+      if (item.activeDays < item.totalPeriodDays) {
+        pushAudit(
+          item.isoDate,
+          'MID_PERIOD_PRORATION',
+          'MID_PERIOD_PRORATION',
+          `Pro-rated accrual for ${item.activeDays}/${item.totalPeriodDays} active days in period ${formatIsoDate(item.periodStart)}..${formatIsoDate(item.periodEnd)}`,
+          {
+            activeDays: item.activeDays,
+            totalPeriodDays: item.totalPeriodDays,
+            periodStart: formatIsoDate(item.periodStart),
+            periodEnd: formatIsoDate(item.periodEnd),
+            proratedHours: accrualHours.toNumber(),
+          },
+        );
+      }
+
+      const ruleId = `ACCRUAL_${policy.accrualFrequency}_T${tier.minMonths}M`;
+      handleAccrualAmount(item.date, item.isoDate, accrualHours, ruleId);
+      continue;
+    }
+
+    // USER_EVENT
+    const ev = item.event;
+    switch (ev.type) {
+      case 'CARRYOVER_RESET': {
+        handleReset(ev.date, false, ev.note);
+        break;
+      }
+      case 'VESTING': {
+        handleVesting(ev.date, ev.note);
+        break;
+      }
+      case 'ACCRUAL': {
+        const accrualEv = ev as AccrualEvent;
+        let accrualHours: Hours;
+        let ruleId = 'ACCRUAL_MANUAL';
+
+        if (accrualEv.hours !== undefined) {
+          accrualHours = Hours.from(accrualEv.hours, roundingMode);
+        } else if (accrualEv.hoursWorked !== undefined) {
+          const tier = evaluateTierForDate(item.date, item.isoDate);
+          const standardAnnualHours = policy.standardAnnualHours ?? 2080;
+          const raw = new Decimal(accrualEv.hoursWorked)
+            .times(tier.annualHours)
+            .div(standardAnnualHours);
+          accrualHours = Hours.from(raw, roundingMode);
+          ruleId = `ACCRUAL_HOURS_WORKED_T${tier.minMonths}M`;
+        } else {
+          accrualHours = Hours.zero();
+        }
+
+        handleAccrualAmount(item.date, item.isoDate, accrualHours, ruleId, accrualEv.note);
+        break;
+      }
+      case 'USAGE': {
+        handleUsage(item.date, ev as UsageEvent);
+        break;
+      }
+      case 'ADJUSTMENT': {
+        const adj = ev as AdjustmentEvent;
+        const delta = Hours.from(adj.hours, roundingMode);
+        currentBalance = currentBalance.add(delta, roundingMode);
+        pushEntry(ev.date, 'ADJUSTMENT', delta, currentBalance, 'MANUAL_ADJUSTMENT', adj.reason);
+        break;
+      }
+      case 'EXPIRATION': {
+        const expEv = ev as ExpirationEvent;
+        const requestedExp = Hours.from(Math.abs(expEv.hours), roundingMode);
+        const actualExp = Hours.min(Hours.max(Hours.zero(), currentBalance), requestedExp);
+        currentBalance = currentBalance.sub(actualExp, roundingMode);
+        ytdExpired = ytdExpired.add(actualExp, roundingMode);
+        pushEntry(
+          ev.date,
+          'EXPIRATION',
+          actualExp.neg(),
+          currentBalance,
+          'MANUAL_EXPIRATION',
+          expEv.note,
+        );
+        break;
+      }
+    }
+  }
+
+  return {
+    ledgerId,
+    employeeId: employee.employeeId,
+    policyId,
+    asOfDate: input.asOfDate,
+    currentBalanceHours: currentBalance.toNumber(),
+    pendingVestingHours: pendingVesting.toNumber(),
+    ytdAccruedHours: ytdAccrued.toNumber(),
+    ytdUsedHours: ytdUsed.toNumber(),
+    ytdExpiredHours: ytdExpired.toNumber(),
+    exact: {
+      currentBalance,
+      pendingVesting,
+      ytdAccrued,
+      ytdUsed,
+      ytdExpired,
+    },
+    entries,
+    auditTrail,
+  };
+}

@@ -1,0 +1,139 @@
+# pto-accrual-engine
+
+Pure, zero-I/O, deterministic TypeScript library for HRIS PTO and leave accrual calculations.
+
+## Zero-I/O Architecture Boundary
+
+All core accrual math and ledger evaluation lives inside `src/domain/` under a **strict zero-I/O boundary**:
+- Allowed imports in `src/domain/`: `decimal.js` (4-decimal fixed-precision `Hours` arithmetic), `luxon` (UTC calendar-date math), `node:crypto` (`createHash` for deterministic SHA-256 `ledgerId` and `entryId` generation), and internal `./` domain modules.
+- No filesystem, network, database, clock (`Date.now()`), or environment reads ever occur in `src/domain/`.
+- Data-driven policy & input validation lives at the boundary in `src/schemas/` using `zod`.
+
+## Evaluation Flow
+
+```mermaid
+flowchart LR
+    A[Policy Config + Employee + Leave Events] --> B[Zod Schema Validation<br/>src/schemas/policy.ts]
+    B --> C[Zero-I/O Domain Engine<br/>src/domain/engine.ts]
+    C --> D[Deterministic Ledger<br/>ledgerId + Balances + LedgerEntry[]]
+    C --> E[Itemized AuditTrail<br/>Proration, Tiers, Caps, Resets, Overdrafts]
+```
+
+## Sample Input & Output
+
+### Input
+
+```json
+{
+  "employee": {
+    "employeeId": "emp-042",
+    "hireDate": "2025-01-16",
+    "fteRatio": 1.0
+  },
+  "policy": {
+    "policyId": "us-standard-2025",
+    "accrualFrequency": "MONTHLY",
+    "resetBasis": "CALENDAR_YEAR",
+    "waitingPeriodDays": 0,
+    "tenureTiers": [
+      { "minMonths": 0, "annualHours": 120 },
+      { "minMonths": 36, "annualHours": 160 },
+      { "minMonths": 60, "annualHours": 200 }
+    ],
+    "maxBalanceCapHours": 240,
+    "carryoverCapHours": 40,
+    "allowNegativeBalance": false,
+    "maxOverdraftHours": 0,
+    "roundingMode": "HALF_UP"
+  },
+  "events": [],
+  "asOfDate": "2025-01-31"
+}
+```
+
+### Output
+
+```json
+{
+  "ledgerId": "<sha256-of-canonical-input>",
+  "employeeId": "emp-042",
+  "policyId": "us-standard-2025",
+  "asOfDate": "2025-01-31",
+  "currentBalanceHours": 5.1613,
+  "pendingVestingHours": 0,
+  "ytdAccruedHours": 5.1613,
+  "ytdUsedHours": 0,
+  "ytdExpiredHours": 0,
+  "entries": [
+    {
+      "entryId": "le_...",
+      "date": "2025-01-31",
+      "type": "ACCRUAL",
+      "deltaHours": 5.1613,
+      "balanceAfterHours": 5.1613,
+      "ruleId": "ACCRUAL_MONTHLY_T0M"
+    }
+  ],
+  "auditTrail": [
+    {
+      "date": "2025-01-31",
+      "code": "MID_PERIOD_PRORATION",
+      "ruleId": "MID_PERIOD_PRORATION",
+      "message": "Pro-rated accrual for 16/31 active days in period 2025-01-01..2025-01-31",
+      "details": {
+        "activeDays": 16,
+        "totalPeriodDays": 31,
+        "periodStart": "2025-01-01",
+        "periodEnd": "2025-01-31",
+        "proratedHours": 5.1613
+      }
+    }
+  ]
+}
+```
+
+## Deployment Targets
+
+This repository follows the **single zero-I/O core, multi-adapter** pattern and supports four usage/deployment targets:
+
+### 1. Importable TypeScript / ESM Library (Zero HTTP Dependencies)
+
+```ts
+import { evaluatePtoLedger } from 'pto-accrual-engine';
+import { parsePtoPolicy } from 'pto-accrual-engine/schemas';
+
+const policy = parsePtoPolicy({ /* ... */ });
+const ledger = evaluatePtoLedger({ employee, policy, events: [], asOfDate: '2025-12-31' });
+```
+
+HTTP/Lambda adapters live in `optionalDependencies` and under the `./api` subpath (`import { buildApp } from 'pto-accrual-engine/api'`), so library consumers importing `"."` or `"./schemas"` pull in zero HTTP packages.
+
+### 2. Standalone Node.js Server
+
+```bash
+npm ci
+npm run build
+HOST=0.0.0.0 PORT=3000 npm start
+```
+
+Exposes `GET /health`, `POST /v1/pto/evaluate`, and OpenAPI docs at `GET /docs` (disable with `ENABLE_DOCS=false`).
+
+### 3. Docker Container
+
+```bash
+docker build -t pto-accrual-engine .
+docker run -p 3000:3000 pto-accrual-engine
+```
+
+### 4. AWS Lambda
+
+Point your Lambda function handler to `dist/lambda.handler`. It lazily initializes and caches `@fastify/aws-lambda` across warm invocations with `enableDocs: false`.
+
+## Quick Start
+
+```bash
+npm ci
+npm run typecheck
+npm test
+npm run build
+```

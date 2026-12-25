@@ -1,0 +1,127 @@
+import { z } from 'zod';
+import type { EmployeeProfile, EvaluatePtoLedgerInput, LeaveEvent, PtoPolicy } from '../domain/types.js';
+
+const ISO_DATE_SCHEMA = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected ISO date string in YYYY-MM-DD format');
+
+export const RoundingModeSchema = z.enum(['HALF_UP', 'HALF_EVEN', 'FLOOR', 'CEIL']);
+
+export const AccrualFrequencySchema = z.enum([
+  'PER_PAY_PERIOD_BIWEEKLY',
+  'SEMI_MONTHLY',
+  'MONTHLY',
+  'HOURS_WORKED',
+]);
+
+export const ResetBasisSchema = z.enum(['CALENDAR_YEAR', 'HIRE_ANNIVERSARY']);
+
+export const WaitingPeriodModeSchema = z.enum(['PENDING_ACCRUAL', 'NO_ACCRUAL']);
+
+export const LeapYearAnniversaryRuleSchema = z.enum(['FEB_28', 'MAR_01']);
+
+export const TenureTierSchema = z.object({
+  minMonths: z.number().int().min(0),
+  annualHours: z.number().min(0),
+});
+
+export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
+  .object({
+    policyId: z.string().min(1).optional(),
+    accrualFrequency: AccrualFrequencySchema,
+    resetBasis: ResetBasisSchema,
+    waitingPeriodDays: z.number().int().min(0),
+    waitingPeriodMode: WaitingPeriodModeSchema.optional(),
+    tenureTiers: z
+      .array(TenureTierSchema)
+      .min(1, 'At least one tenure tier is required')
+      .refine(
+        (tiers) => {
+          for (let i = 1; i < tiers.length; i++) {
+            if (tiers[i]!.minMonths <= tiers[i - 1]!.minMonths) {
+              return false;
+            }
+          }
+          return true;
+        },
+        { message: 'tenureTiers must be strictly sorted by minMonths ascending' },
+      ),
+    maxBalanceCapHours: z.number().min(0).optional(),
+    carryoverCapHours: z.number().min(0).optional(),
+    allowNegativeBalance: z.boolean(),
+    maxOverdraftHours: z.number().min(0),
+    roundingMode: RoundingModeSchema.optional(),
+    leapYearAnniversaryRule: LeapYearAnniversaryRuleSchema.optional(),
+    standardAnnualHours: z.number().positive().optional(),
+    biweeklyAnchorDate: ISO_DATE_SCHEMA.optional(),
+  })
+  .refine(
+    (p) => p.allowNegativeBalance || p.maxOverdraftHours === 0 || p.maxOverdraftHours >= 0,
+    { message: 'maxOverdraftHours must be non-negative' },
+  );
+
+export const EmployeeProfileSchema: z.ZodType<EmployeeProfile> = z.object({
+  employeeId: z.string().min(1),
+  hireDate: ISO_DATE_SCHEMA,
+  terminationDate: ISO_DATE_SCHEMA.optional(),
+  fteRatio: z.number().min(0).max(1).optional(),
+});
+
+export const LeaveEventSchema: z.ZodType<LeaveEvent> = z.discriminatedUnion('type', [
+  z.object({
+    id: z.string().min(1).optional(),
+    type: z.literal('ACCRUAL'),
+    date: ISO_DATE_SCHEMA,
+    hours: z.number().optional(),
+    hoursWorked: z.number().min(0).optional(),
+    note: z.string().optional(),
+  }),
+  z.object({
+    id: z.string().min(1).optional(),
+    type: z.literal('USAGE'),
+    date: ISO_DATE_SCHEMA,
+    hours: z.number().min(0),
+    note: z.string().optional(),
+  }),
+  z.object({
+    id: z.string().min(1).optional(),
+    type: z.literal('ADJUSTMENT'),
+    date: ISO_DATE_SCHEMA,
+    hours: z.number(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    id: z.string().min(1).optional(),
+    type: z.literal('CARRYOVER_RESET'),
+    date: ISO_DATE_SCHEMA,
+    note: z.string().optional(),
+  }),
+  z.object({
+    id: z.string().min(1).optional(),
+    type: z.literal('EXPIRATION'),
+    date: ISO_DATE_SCHEMA,
+    hours: z.number().min(0),
+    note: z.string().optional(),
+  }),
+  z.object({
+    id: z.string().min(1).optional(),
+    type: z.literal('VESTING'),
+    date: ISO_DATE_SCHEMA,
+    note: z.string().optional(),
+  }),
+]);
+
+export const EvaluatePtoLedgerInputSchema: z.ZodType<EvaluatePtoLedgerInput> = z.object({
+  employee: EmployeeProfileSchema,
+  policy: PtoPolicySchema,
+  events: z.array(LeaveEventSchema),
+  asOfDate: ISO_DATE_SCHEMA,
+});
+
+export function parsePtoPolicy(raw: unknown): PtoPolicy {
+  return PtoPolicySchema.parse(raw);
+}
+
+export function parseEvaluatePtoLedgerInput(raw: unknown): EvaluatePtoLedgerInput {
+  return EvaluatePtoLedgerInputSchema.parse(raw);
+}
