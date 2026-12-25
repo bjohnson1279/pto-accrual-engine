@@ -171,6 +171,22 @@ describe('Strict Zero-I/O boundary in src/domain/', () => {
     expect(() => parse(1.5)).toThrow(/carryoverExpiresAfterMonths/);
   });
 
+  it('accepts payOutEarnedGrantOnly as a boolean', () => {
+    const parse = (payOutEarnedGrantOnly: unknown) =>
+      parsePtoPolicy({
+        accrualFrequency: 'ANNUAL_GRANT',
+        resetBasis: 'CALENDAR_YEAR',
+        waitingPeriodDays: 0,
+        tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+        terminationBalanceAction: 'PAY_OUT',
+        payOutEarnedGrantOnly,
+        allowNegativeBalance: false,
+        maxOverdraftHours: 0,
+      });
+    expect(parse(true).payOutEarnedGrantOnly).toBe(true);
+    expect(() => parse('yes')).toThrow(/payOutEarnedGrantOnly/);
+  });
+
   it('accepts annual limits and rejects negative ones', () => {
     const parse = (limits: object) =>
       parsePtoPolicy({

@@ -62,6 +62,7 @@ export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
     prorateTenureChanges: z.boolean().optional(),
     excludeUnpaidLeaveFromTenure: z.boolean().optional(),
     terminationBalanceAction: TerminationBalanceActionSchema.optional(),
+    payOutEarnedGrantOnly: z.boolean().optional(),
     maxBalanceCapHours: z.number().min(0).optional(),
     maxAnnualAccrualHours: z.number().min(0).optional(),
     maxAnnualUsageHours: z.number().min(0).optional(),
