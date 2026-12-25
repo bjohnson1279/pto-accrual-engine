@@ -17,6 +17,7 @@ import type {
   AdjustmentEvent,
   AuditCode,
   AuditEntry,
+  EmployeeProfile,
   EvaluatePtoLedgerInput,
   ExpirationEvent,
   LeaveEvent,
@@ -108,6 +109,76 @@ function selectTenureTier(sortedTiers: readonly TenureTier[], tenureMonths: numb
   return active;
 }
 
+interface FteSpan {
+  start: DateTime<true>;
+  fteRatio: number;
+}
+
+interface FteSegment {
+  start: DateTime<true>;
+  end: DateTime<true>;
+  days: number;
+  fteRatio: number;
+}
+
+function assertFteRatio(fteRatio: number, fieldName: string): void {
+  if (!Number.isFinite(fteRatio) || fteRatio < 0 || fteRatio > 1) {
+    throw new RangeError(`${fieldName} must be between 0.0 and 1.0, received: ${fteRatio}`);
+  }
+}
+
+/** Builds the FTE ratio in force from each date, merging changes that keep the same ratio. */
+function buildFteTimeline(employee: EmployeeProfile, hireDate: DateTime<true>): FteSpan[] {
+  const initialRatio = employee.fteRatio ?? 1.0;
+  assertFteRatio(initialRatio, 'fteRatio');
+
+  const timeline: FteSpan[] = [{ start: hireDate, fteRatio: initialRatio }];
+  let previousDate = hireDate;
+  for (const change of employee.fteChanges ?? []) {
+    const start = parseIsoDate(change.effectiveDate, 'fteChanges.effectiveDate');
+    assertFteRatio(change.fteRatio, 'fteChanges.fteRatio');
+    if (start <= hireDate) {
+      throw new RangeError(
+        `fteChanges.effectiveDate (${change.effectiveDate}) must be after hireDate (${employee.hireDate})`,
+      );
+    }
+    if (start <= previousDate) {
+      throw new RangeError(
+        `fteChanges must be in strictly ascending date order, received ${change.effectiveDate} after ${formatIsoDate(previousDate)}`,
+      );
+    }
+    previousDate = start;
+    if (change.fteRatio !== timeline.at(-1)!.fteRatio) {
+      timeline.push({ start, fteRatio: change.fteRatio });
+    }
+  }
+  return timeline;
+}
+
+/** Splits the inclusive range [start, end] wherever the FTE ratio changes. */
+function splitByFte(
+  timeline: readonly FteSpan[],
+  start: DateTime<true>,
+  end: DateTime<true>,
+): FteSegment[] {
+  const segments: FteSegment[] = [];
+  timeline.forEach((span, index) => {
+    const next = timeline[index + 1];
+    const segmentStart = span.start > start ? span.start : start;
+    const segmentEnd =
+      next && next.start <= end ? (next.start.minus({ days: 1 }) as DateTime<true>) : end;
+    if (segmentStart <= segmentEnd) {
+      segments.push({
+        start: segmentStart,
+        end: segmentEnd,
+        days: inclusiveDaysBetween(segmentStart, segmentEnd),
+        fteRatio: span.fteRatio,
+      });
+    }
+  });
+  return segments;
+}
+
 interface ScheduledAccrualItem {
   kind: 'SCHEDULED_ACCRUAL';
   date: DateTime<true>;
@@ -117,6 +188,7 @@ interface ScheduledAccrualItem {
   periodStart: DateTime<true>;
   periodEnd: DateTime<true>;
   activeDays: number;
+  fteSegments: FteSegment[];
   totalPeriodDays: number;
   periodsPerYear: number;
 }
@@ -157,7 +229,7 @@ function validatePolicyAndEmployee(input: EvaluatePtoLedgerInput): {
   hireDate: DateTime<true>;
   asOfDate: DateTime<true>;
   terminationDate?: DateTime<true>;
-  fteRatio: number;
+  fteTimeline: FteSpan[];
   sortedTiers: TenureTier[];
   roundingMode: RoundingMode;
   leapYearRule: LeapYearAnniversaryRule;
@@ -176,10 +248,7 @@ function validatePolicyAndEmployee(input: EvaluatePtoLedgerInput): {
     );
   }
 
-  const fteRatio = employee.fteRatio ?? 1.0;
-  if (!Number.isFinite(fteRatio) || fteRatio < 0 || fteRatio > 1) {
-    throw new RangeError(`fteRatio must be between 0.0 and 1.0, received: ${fteRatio}`);
-  }
+  const fteTimeline = buildFteTimeline(employee, hireDate);
 
   if (!Number.isInteger(policy.waitingPeriodDays) || policy.waitingPeriodDays < 0) {
     throw new RangeError(
@@ -222,7 +291,7 @@ function validatePolicyAndEmployee(input: EvaluatePtoLedgerInput): {
     hireDate,
     asOfDate,
     terminationDate,
-    fteRatio,
+    fteTimeline,
     sortedTiers,
     roundingMode: policy.roundingMode ?? 'HALF_UP',
     leapYearRule: policy.leapYearAnniversaryRule ?? 'FEB_28',
@@ -273,7 +342,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
     hireDate,
     asOfDate,
     terminationDate,
-    fteRatio,
+    fteTimeline,
     sortedTiers,
     roundingMode,
     leapYearRule,
@@ -477,6 +546,7 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
         periodStart: period.start,
         periodEnd: period.end,
         activeDays,
+        fteSegments: splitByFte(fteTimeline, activeStart, activeEnd),
         totalPeriodDays,
         periodsPerYear: period.periodsPerYear,
       });
@@ -810,15 +880,42 @@ export function evaluatePtoLedger(input: EvaluatePtoLedgerInput): PtoLedgerResul
 
     if (item.kind === 'SCHEDULED_ACCRUAL') {
       const tier = evaluateTierForDate(item.date, item.isoDate);
-      const rawPeriodHours = new Decimal(tier.annualHours)
-        .div(item.periodsPerYear)
-        .times(fteRatio)
-        .times(item.activeDays)
+      // Sum the parts unrounded, so a split period is rounded only once
+      const rawPeriodHours = item.fteSegments
+        .reduce(
+          (sum, segment) =>
+            sum.plus(
+              new Decimal(tier.annualHours)
+                .div(item.periodsPerYear)
+                .times(segment.fteRatio)
+                .times(segment.days),
+            ),
+          new Decimal(0),
+        )
         .div(item.totalPeriodDays);
 
       const accrualHours = Hours.from(rawPeriodHours, roundingMode);
 
-      if (fteRatio < 1) {
+      const fteRatio = item.fteSegments[0]!.fteRatio;
+      if (item.fteSegments.length > 1) {
+        for (const segment of item.fteSegments) {
+          const segmentStart = formatIsoDate(segment.start);
+          const segmentEnd = formatIsoDate(segment.end);
+          pushAudit(
+            item.isoDate,
+            'FTE_CHANGE_PRORATION',
+            'FTE_CHANGE_PRORATION',
+            `Accrued ${segment.days}/${item.totalPeriodDays} days at FTE ratio ${segment.fteRatio} for ${segmentStart}..${segmentEnd}`,
+            {
+              segmentStart,
+              segmentEnd,
+              segmentDays: segment.days,
+              totalPeriodDays: item.totalPeriodDays,
+              fteRatio: segment.fteRatio,
+            },
+          );
+        }
+      } else if (fteRatio < 1) {
         pushAudit(
           item.isoDate,
           'FTE_SCALING',

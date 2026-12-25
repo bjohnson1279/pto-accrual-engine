@@ -103,6 +103,36 @@ describe('pto-accrual-engine :: Fastify API adapter (buildApp)', () => {
     expect(res.json().detail).toContain('carryoverCap');
   });
 
+  it('accepts employee.fteChanges and rejects misspelled fields inside it', async () => {
+    app = buildApp({ logger: false, enableDocs: false });
+    const evaluate = (fteChange: Record<string, unknown>) =>
+      app!.inject({
+        method: 'POST',
+        url: '/v1/pto/evaluate',
+        payload: {
+          employee: { employeeId: 'emp-fte', hireDate: '2025-01-01', fteChanges: [fteChange] },
+          policy: {
+            accrualFrequency: 'MONTHLY',
+            resetBasis: 'CALENDAR_YEAR',
+            waitingPeriodDays: 0,
+            tenureTiers: [{ minMonths: 0, annualHours: 120 }],
+            allowNegativeBalance: false,
+            maxOverdraftHours: 0,
+          },
+          events: [],
+          asOfDate: '2025-12-31',
+        },
+      });
+
+    const ok = await evaluate({ effectiveDate: '2025-07-01', fteRatio: 0.5 });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().currentBalanceHours).toBe(90);
+
+    const typo = await evaluate({ effectiveDate: '2025-07-01', fteRatio: 0.5, endDate: '2025-08-01' });
+    expect(typo.statusCode).toBe(400);
+    expect(typo.json().detail).toContain('endDate');
+  });
+
   it('returns RFC 7807 422 problem+json on domain RangeError (e.g., terminationDate before hireDate)', async () => {
     app = buildApp({ logger: false, enableDocs: false });
     const res = await app.inject({

@@ -2,6 +2,7 @@ export {
   AccrualFrequencySchema,
   EmployeeProfileSchema,
   EvaluatePtoLedgerInputSchema,
+  FteChangeSchema,
   LeapYearAnniversaryRuleSchema,
   LeaveEventSchema,
   PtoPolicySchema,
