@@ -124,6 +124,22 @@ The policy year follows `resetBasis`, and the grant posts after that day's carry
 - A grant covers its whole policy year. If the policy changes before then, nothing more is scheduled until that year ends.
 - Termination does not take back unused hours. `terminationBalanceAction` applies to the whole balance.
 
+## Expiring Carryover
+
+`carryoverCapHours` limits how many hours carry into a new policy year. Set `carryoverExpiresAfterMonths` to also give the carried hours a use-by date:
+
+```json
+"carryoverCapHours": 40,
+"carryoverExpiresAfterMonths": 3
+```
+
+With a January 1 reset, March 31 is the last day to use them. What is left is removed on April 1, before that day's usage, with an `EXPIRATION` entry and a `CARRYOVER_EXPIRED` audit row.
+
+- Usage, negative adjustments and `EXPIRATION` events take the hours that expire soonest first.
+- Each year's carried hours keep the use-by date set when they were carried, even if the policy changes later.
+- `expiringCarryover` in the result lists the hours that still have a use-by date. It is omitted when there are none.
+- Use-by dates end at termination. Hours retained for a rehire do not expire until they are carried again.
+
 ## Mid-Period Tenure Increases
 
 By default, a tenure tier reached partway through an accrual period applies to the whole period. Set `"prorateTenureChanges": true` in the policy to apply it only from the day it is reached. Each part then accrues by its share of days, with one `TENURE_CHANGE_PRORATION` audit row per part. `HOURS_WORKED` accrual is not affected: it uses the tier on the event date.

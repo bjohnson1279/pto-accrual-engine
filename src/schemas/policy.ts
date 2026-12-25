@@ -56,6 +56,7 @@ export const PtoPolicySchema: z.ZodType<PtoPolicy> = z
     terminationBalanceAction: TerminationBalanceActionSchema.optional(),
     maxBalanceCapHours: z.number().min(0).optional(),
     carryoverCapHours: z.number().min(0).optional(),
+    carryoverExpiresAfterMonths: z.number().int().min(1).optional(),
     allowNegativeBalance: z.boolean(),
     maxOverdraftHours: z.number().min(0),
     roundingMode: RoundingModeSchema.optional(),

@@ -97,6 +97,11 @@ export interface PtoPolicy {
   maxBalanceCapHours?: number;
   /** Optional max hours rolled into the new policy year; excess expires explicitly. */
   carryoverCapHours?: number;
+  /**
+   * Months after a carryover reset when unused carried hours expire (default: never).
+   * With a January 1 reset, 3 makes March 31 the last day to use them.
+   */
+  carryoverExpiresAfterMonths?: number;
   /** Whether usage may take the balance below zero. */
   allowNegativeBalance: boolean;
   /** Maximum negative balance allowed when allowNegativeBalance is true (positive number, e.g. 40 allows down to -40). */
@@ -231,7 +236,8 @@ export type AuditCode =
   | 'UNPAID_LEAVE_NO_ACCRUAL'
   | 'UNPAID_LEAVE_USAGE_BLOCKED'
   | 'TERMINATION_BALANCE_SETTLED'
-  | 'REHIRED';
+  | 'REHIRED'
+  | 'CARRYOVER_EXPIRED';
 
 export interface AuditEntry {
   date: IsoDate;
@@ -239,6 +245,12 @@ export interface AuditEntry {
   ruleId: string;
   message: string;
   details: Record<string, string | number | boolean>;
+}
+
+export interface ExpiringCarryover {
+  hours: number;
+  /** Date the hours are removed. The day before is the last day to use them. */
+  expiresOn: IsoDate;
 }
 
 export interface PtoLedgerResult {
@@ -251,6 +263,8 @@ export interface PtoLedgerResult {
   ytdAccruedHours: number;
   ytdUsedHours: number;
   ytdExpiredHours: number;
+  /** The part of currentBalanceHours that has a use-by date, soonest first. Omitted when there is none. */
+  expiringCarryover?: ExpiringCarryover[];
   /** Exact Hours value objects for callers needing Decimal-backed arithmetic. */
   exact: {
     currentBalance: Hours;
