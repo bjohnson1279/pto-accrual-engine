@@ -31,7 +31,7 @@
     "start": "node dist/server.js"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.0.0"
   },
   "dependencies": {
     "decimal.js": "^10.6.0",
@@ -47,7 +47,7 @@
   },
   "devDependencies": {
     "@types/luxon": "^3.7.1",
-    "@types/node": "^22.15.3",
+    "@types/node": "^24.0.0",
     "typescript": "^5.8.3",
     "vitest": "^4.1.12"
   }
