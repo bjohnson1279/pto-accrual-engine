@@ -98,7 +98,7 @@ export function forecastPtoRequests(input: ForecastPtoRequestsInput): ForecastRe
     // Hold the hours for this request when checking the next ones
     bookedEvents = trialEvents;
     booked = trial;
-    usage.forEach((event) => requestIdByUsage.set(event, requestId));
+    for (const event of usage) requestIdByUsage.set(event, requestId);
     return {
       requestId,
       status: 'COVERED',
